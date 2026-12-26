@@ -7,6 +7,7 @@ import {
   CasInfo
 } from './types.js';
 import { CasParser } from './cas_parser.js';
+import { RescueReport, detectUpmFormat, padImage } from './disk_rescue.js';
 
 export class UpmDisk {
   private data: Uint8Array = new Uint8Array(0);
@@ -39,28 +40,9 @@ export class UpmDisk {
    */
   public load(bytes: Uint8Array, name: string = 'LEMEZ.IMG'): boolean {
     this.diskName = name;
-    // Formátum meghatározása méret alapján
-    let detectedFormat: DiskFormat | null = null;
-    for (const key in DISK_FORMATS) {
-      if (DISK_FORMATS[key].totalSize === bytes.length) {
-        detectedFormat = DISK_FORMATS[key];
-        break;
-      }
-    }
-
-    if (!detectedFormat) {
-      // Ha nem standard méret, de legalább akkora mint a rendszer + dir (22528 bájt)
-      // Feltételezzük a standard 720KB-ot ha 737280, egyébként hiba
-      if (bytes.length === 737280) {
-        detectedFormat = DISK_FORMATS['96tpi_ds'];
-      } else {
-        throw new Error(`Nem támogatott lemezméret: ${bytes.length} bájt. Az UPM lemezek általában 737280 bájtosak (720 KB).`);
-      }
-    }
-
-    this.format = detectedFormat;
-    this.data = new Uint8Array(bytes.length);
-    this.data.set(bytes);
+    this.format = detectUpmFormat(bytes);
+    // Csonka képfájlnál a hiányzó rész nullákkal egészül ki
+    this.data = padImage(bytes, this.format.totalSize);
     this.isLoaded = true;
     this.refreshCatalog();
     return true;
@@ -167,6 +149,10 @@ export class UpmDisk {
       if (ent.isDeleted || ent.user > 15 || !ent.name) {
         continue;
       }
+      // Sérült katalógusbejegyzés (vezérlőkarakter a névben, lehetetlen rekordszám)
+      if (ent.rc > 128 || /[\x00-\x1F\x7F]/.test(ent.fullName)) {
+        continue;
+      }
       const key = `${ent.user}:${ent.fullName}`;
       if (!fileMap.has(key)) {
         fileMap.set(key, []);
@@ -206,7 +192,7 @@ export class UpmDisk {
       let exactBytes = logicalBytes;
 
       if (allBlocks.length > 0) {
-        const firstBlockData = this.readBlock(allBlocks[0]);
+        const firstBlockData = this.readBlockSafe(allBlocks[0]);
         if (firstBlockData.length >= 16) {
           const parsed = CasParser.parse(firstBlockData);
           if (parsed) {
@@ -270,6 +256,14 @@ export class UpmDisk {
     return this.data.subarray(offset, offset + this.format.blockSize);
   }
 
+  /** Mint a readBlock, de érvénytelen (sérült) blokkmutatónál nullákat ad vissza */
+  private readBlockSafe(blockIndex: number): Uint8Array {
+    if (blockIndex < this.format.dirBlocks || blockIndex >= this.format.totalBlocks) {
+      return new Uint8Array(this.format.blockSize);
+    }
+    return this.readBlock(blockIndex);
+  }
+
   /**
    * Egy adott blokk (2048 bájt) megírása a lemezen
    */
@@ -304,7 +298,7 @@ export class UpmDisk {
 
       for (const blk of ent.blocks) {
         if (entRecOffset >= entRecords) break;
-        const blkData = this.readBlock(blk);
+        const blkData = this.readBlockSafe(blk);
         const recsFromBlock = Math.min(16, entRecords - entRecOffset);
         const bytesFromBlock = recsFromBlock * 128;
 
@@ -403,6 +397,8 @@ export class UpmDisk {
 
     // A lefoglalt adatblokkokat is 0xE5-tel feltölthetjük a tiszta lemezképért
     for (const blk of file.blocks) {
+      // Sérült mutató nem törölheti a katalógust
+      if (blk < this.format.dirBlocks || blk >= this.format.totalBlocks) continue;
       const dirOffset = this.format.trackOffset * this.format.sectorsPerTrack * this.format.bytesPerSector;
       const off = dirOffset + blk * this.format.blockSize;
       this.data.subarray(off, off + this.format.blockSize).fill(0xE5);
@@ -780,17 +776,7 @@ export class UpmDisk {
     if (!this.isLoaded) return;
 
     // 1. Összes fájl beolvasása nyers bájtokkal és attribútumokkal
-    const fileDumps: {
-      user: number;
-      name: string;
-      ext: string;
-      fullName: string;
-      readOnly: boolean;
-      system: boolean;
-      rawBytes: Uint8Array;
-      totalRecords: number;
-      diskOrder: number;
-    }[] = [];
+    const fileDumps: UpmFileDump[] = [];
 
     for (const f of this.files) {
       const rawBytes = this.readFile(f.fullName, f.user, false);
@@ -821,6 +807,66 @@ export class UpmDisk {
       fileDumps.sort((a, b) => a.diskOrder - b.diskOrder);
     }
 
+    this.rebuildFromDumps(fileDumps);
+  }
+
+  /**
+   * Hibátlan szerkezetű lemez felépítése a megmentett fájlokból.
+   * Visszatérési érték: a helyhiány miatt kimaradt gazdátlan töredékek száma.
+   */
+  public loadRescued(bytes: Uint8Array, report: RescueReport, name: string): number {
+    this.load(bytes, name);
+    const buildDumps = (withLost: boolean): UpmFileDump[] => {
+      const dumps: UpmFileDump[] = [];
+      for (const f of report.files) {
+        if (f.status === 'deleted' || (f.status === 'lost' && !withLost)) continue;
+        const totalRecords = Math.ceil(f.bytes.length / 128);
+        const rawBytes = new Uint8Array(totalRecords * 128);
+        rawBytes.set(f.bytes);
+        let fileName = f.name;
+        for (let i = 1; dumps.some(d => d.user === f.user && d.name === fileName && d.ext === f.ext); i++) {
+          const suffix = `~${i}`;
+          fileName = f.name.substring(0, 8 - suffix.length) + suffix;
+        }
+        dumps.push({
+          user: f.user,
+          name: fileName,
+          ext: f.ext,
+          fullName: f.ext ? `${fileName}.${f.ext}` : fileName,
+          readOnly: (f.attr & 0x01) !== 0,
+          system: (f.attr & 0x04) !== 0,
+          rawBytes,
+          totalRecords,
+          diskOrder: dumps.length
+        });
+      }
+      return dumps;
+    };
+
+    const lostCount = report.files.filter(f => f.status === 'lost').length;
+    try {
+      this.rebuildFromDumps(buildDumps(true));
+      return 0;
+    } catch (err) {
+      if (lostCount === 0) throw err;
+      this.rebuildFromDumps(buildDumps(false));
+      return lostCount;
+    }
+  }
+
+  /** A katalógus és az adatterület újraírása; hiba esetén az eredeti állapot marad */
+  private rebuildFromDumps(fileDumps: UpmFileDump[]): void {
+    const backup = new Uint8Array(this.data);
+    try {
+      this.writeDumps(fileDumps);
+    } catch (err) {
+      this.data = backup;
+      this.refreshCatalog();
+      throw err;
+    }
+  }
+
+  private writeDumps(fileDumps: UpmFileDump[]): void {
     // 3. Katalógus és adatblokkok törlése 0xE5-tel (rendszer boot sávok 0..3 érintetlenek maradnak)
     const dirOffset = this.format.trackOffset * this.format.sectorsPerTrack * this.format.bytesPerSector;
     this.data.subarray(dirOffset, this.data.length).fill(0xE5);
@@ -849,6 +895,9 @@ export class UpmDisk {
 
       for (let extIdx = 0; extIdx < neededExtents; extIdx++) {
         const dirEntryIdx = nextFreeDirEntry++;
+        if (dirEntryIdx >= this.format.maxDirEntries) {
+          throw new Error('A lemezkatalógus megtelt!');
+        }
         const entryOffset = dirOffset + dirEntryIdx * 32;
         const entryBytes = new Uint8Array(32);
         entryBytes[0] = file.user & 0x0F;
@@ -896,4 +945,16 @@ export class UpmDisk {
 
     this.refreshCatalog();
   }
+}
+
+interface UpmFileDump {
+  user: number;
+  name: string;
+  ext: string;
+  fullName: string;
+  readOnly: boolean;
+  system: boolean;
+  rawBytes: Uint8Array;
+  totalRecords: number;
+  diskOrder: number;
 }

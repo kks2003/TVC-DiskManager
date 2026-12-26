@@ -583,6 +583,19 @@ function buildSingleHtml() {
       z-index: 5;
     }
 
+    /* Lemezmentés jelentés */
+    .rescue-headline { font-size: 15px; font-weight: 700; }
+    .rescue-good { color: var(--accent-tvc-green); }
+    .rescue-bad { color: var(--accent-tvc-red); }
+    .rescue-summary { color: var(--text-muted); margin-bottom: 12px; }
+    .rescue-issues { list-style: none; margin-bottom: 14px; }
+    .rescue-issues li { padding: 4px 0; }
+    .rescue-table { width: 100%; border-collapse: collapse; }
+    .rescue-table td { padding: 6px 8px 6px 0; border-top: 1px solid var(--border-color); vertical-align: top; }
+    .rescue-path { font-family: var(--font-mono); overflow-wrap: anywhere; }
+    .rescue-note { font-family: var(--font-sans); font-size: 12px; color: var(--text-muted); }
+    .rescue-size { text-align: right; white-space: nowrap; }
+
     /* Modális ablakok */
     .modal {
       display: none;
@@ -825,6 +838,10 @@ function buildSingleHtml() {
             🧹 Lemez defragmentálása
           </button>
 
+          <button class="btn btn-secondary" id="btn-rescue-disk" title="Hibás lemez vizsgálata, a menthető fájlok kinyerése és javított lemezkép készítése">
+            🩺 Ellenőrzés és adatmentés
+          </button>
+
           <button class="btn btn-success" id="btn-save-disk">
             💾 Lemez mentése (.IMG / .DSK)
           </button>
@@ -1047,6 +1064,23 @@ function buildSingleHtml() {
       </div>
     </div>
 
+    <!-- Lemezmentés modal -->
+    <div id="modal-rescue" class="modal">
+      <div class="modal-backdrop"></div>
+      <div class="modal-content modal-content-lg">
+        <div class="modal-header">
+          <h3>🩺 Lemez ellenőrzése és adatmentés</h3>
+          <button class="modal-close">&times;</button>
+        </div>
+        <div class="modal-body" id="rescue-body"></div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary modal-close" style="width: auto;">Bezárás</button>
+          <button class="btn btn-secondary" id="btn-rescue-rebuild" style="width: auto;" title="Új, hibátlan szerkezetű lemezkép a megmentett fájlokból (törölt fájlok nélkül)">🔧 Javított lemezkép megnyitása</button>
+          <button class="btn btn-primary" id="btn-rescue-zip" style="width: auto;">⬇️ Megmentett fájlok letöltése (ZIP)</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Értesítő toast -->
     <div id="notification-toast" class="notification-toast"></div>
   `;
@@ -1063,6 +1097,10 @@ function buildSingleHtml() {
     .replace(/export /g, '');
 
   const casParserJs = fs.readFileSync(path.join(distDir, 'cas_parser.js'), 'utf8')
+    .replace(/import .*;?\n/g, '')
+    .replace(/export /g, '');
+
+  const diskRescueJs = fs.readFileSync(path.join(distDir, 'disk_rescue.js'), 'utf8')
     .replace(/import .*;?\n/g, '')
     .replace(/export /g, '');
 
@@ -1086,6 +1124,7 @@ function buildSingleHtml() {
       ${typesJs}
       ${zipWriterJs}
       ${casParserJs}
+      ${diskRescueJs}
       ${upmDiskJs}
       ${fatDiskJs}
       ${appJs}
@@ -1112,6 +1151,7 @@ ${combinedJs}
 </html>`;
 
   fs.writeFileSync(path.join(__dirname, 'index.html'), fullHtml, 'utf8');
+  fs.writeFileSync(path.join(__dirname, 'TVC_DiskManager.html'), fullHtml, 'utf8');
   fs.writeFileSync(path.join(rootDir, 'UPM_DiskManager.html'), fullHtml, 'utf8');
   fs.writeFileSync(path.join(rootDir, 'TVC_DiskManager.html'), fullHtml, 'utf8');
   console.log("Sikeresen elkészült a TVC Lemezkezelő (UPM & VT-DOS) HTML alkalmazás!");

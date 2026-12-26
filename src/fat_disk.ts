@@ -5,6 +5,7 @@ import {
   BlockStatus
 } from './types.js';
 import { CasParser } from './cas_parser.js';
+import { FatGeometry, RescueReport, detectFatGeometry, mergeFatTables, padImage } from './disk_rescue.js';
 
 export class FatDisk {
   private data: Uint8Array = new Uint8Array(0);
@@ -34,39 +35,14 @@ export class FatDisk {
   private totalClusters: number = 713;
   private clusterSize: number = 1024;                 // 2 * 512
 
+  // A FAT másolatok összefésült, olvasáshoz használt képe
+  private fatView: Uint16Array = new Uint16Array(0);
+
   /**
    * Megvizsgálja, hogy a bájtok érvényes FAT12 / DOS lemezképet alkotnak-e
    */
   public static isFatImage(bytes: Uint8Array): boolean {
-    if (bytes.length < 512) return false;
-    const bps = bytes[11] | (bytes[12] << 8);
-    const spc = bytes[13];
-    const rsv = bytes[14] | (bytes[15] << 8);
-    const nf = bytes[16];
-    const media = bytes[21];
-    const spf = bytes[22] | (bytes[23] << 8);
-
-    if (bps !== 512) return false;
-    if (spc !== 1 && spc !== 2 && spc !== 4) return false;
-    if (rsv < 1 || rsv > 32) return false;
-    if (nf !== 1 && nf !== 2) return false;
-    if (media < 0xF0) return false;
-    if (spf < 1 || spf > 64) return false;
-
-    // Ellenőrizzük a FAT első 3 bájtját: media, 0xFF, 0xFF
-    const fatOff = rsv * bps;
-    if (bytes.length >= fatOff + 3) {
-      if (bytes[fatOff] === media && bytes[fatOff + 1] === 0xFF && bytes[fatOff + 2] === 0xFF) {
-        return true;
-      }
-    }
-
-    // Boot szignatúra 0x55, 0xAA ellenőrzése
-    if (bytes[510] === 0x55 && bytes[511] === 0xAA) {
-      return true;
-    }
-
-    return false;
+    return detectFatGeometry(bytes) !== null;
   }
 
   /**
@@ -94,7 +70,17 @@ export class FatDisk {
     this.data = new Uint8Array(this.totalSectors * 512);
     this.data.fill(0x00);
 
-    // Boot szektor generálása
+    this.writeBootSector();
+
+    // FAT1 és FAT2 inicializálása
+    this.resetFatTables();
+
+    this.isLoaded = true;
+  }
+
+  /** Boot szektor generálása az aktuális geometria alapján */
+  private writeBootSector(): void {
+    this.data.subarray(0, 512).fill(0x00);
     this.data[0] = 0xEB;
     this.data[1] = 0x3C;
     this.data[2] = 0x90;
@@ -120,16 +106,38 @@ export class FatDisk {
     // Boot signature
     this.data[510] = 0x55;
     this.data[511] = 0xAA;
+  }
 
-    // FAT1 és FAT2 inicializálása
+  /** Minden FAT másolat ürítése */
+  private resetFatTables(): void {
     for (let f = 0; f < this.numFATs; f++) {
       const off = this.fatStart + f * this.fatSize;
+      this.data.subarray(off, off + this.fatSize).fill(0x00);
       this.data[off] = this.mediaDescriptor;
       this.data[off + 1] = 0xFF;
       this.data[off + 2] = 0xFF;
     }
+    this.refreshFatView();
+  }
 
-    this.isLoaded = true;
+  private getGeometry(): FatGeometry {
+    return {
+      bytesPerSector: this.bytesPerSector,
+      sectorsPerCluster: this.sectorsPerCluster,
+      reservedSectors: this.reservedSectors,
+      numFATs: this.numFATs,
+      rootEntries: this.rootEntries,
+      totalSectors: this.totalSectors,
+      mediaDescriptor: this.mediaDescriptor,
+      sectorsPerFAT: this.sectorsPerFAT,
+      sectorsPerTrack: this.sectorsPerTrack,
+      heads: this.heads,
+      fromBpb: true
+    };
+  }
+
+  private refreshFatView(): void {
+    this.fatView = mergeFatTables(this.data, this.getGeometry()).entries;
   }
 
   /**
@@ -139,21 +147,25 @@ export class FatDisk {
     this.diskName = name;
     this.currentPath = '\\';
 
-    this.bytesPerSector = bytes[11] | (bytes[12] << 8) || 512;
-    this.sectorsPerCluster = bytes[13] || 2;
-    this.reservedSectors = bytes[14] | (bytes[15] << 8) || 1;
-    this.numFATs = bytes[16] || 2;
-    this.rootEntries = bytes[17] | (bytes[18] << 8) || 112;
-    this.totalSectors = bytes[19] | (bytes[20] << 8) || Math.floor(bytes.length / 512);
-    this.mediaDescriptor = bytes[21] || 0xF9;
-    this.sectorsPerFAT = bytes[22] | (bytes[23] << 8) || 3;
-    this.sectorsPerTrack = bytes[24] | (bytes[25] << 8) || 9;
-    this.heads = bytes[26] | (bytes[27] << 8) || 2;
+    const geo = detectFatGeometry(bytes);
+    if (!geo) throw new Error('A lemezkép nem ismerhető fel VT-DOS / FAT12 lemezként.');
+    this.bytesPerSector = geo.bytesPerSector;
+    this.sectorsPerCluster = geo.sectorsPerCluster;
+    this.reservedSectors = geo.reservedSectors;
+    this.numFATs = geo.numFATs;
+    this.rootEntries = geo.rootEntries;
+    this.totalSectors = geo.totalSectors;
+    this.mediaDescriptor = geo.mediaDescriptor;
+    this.sectorsPerFAT = geo.sectorsPerFAT;
+    this.sectorsPerTrack = geo.sectorsPerTrack;
+    this.heads = geo.heads;
+    this.format = this.totalSectors <= 720 ? DISK_FORMATS['vtdos_360k'] : DISK_FORMATS['vtdos_720k'];
 
     this.recomputeGeometry();
 
-    this.data = new Uint8Array(bytes.length);
-    this.data.set(bytes);
+    // Csonka képfájlnál a hiányzó rész nullákkal egészül ki
+    this.data = padImage(bytes, this.totalSectors * this.bytesPerSector);
+    this.refreshFatView();
     this.isLoaded = true;
     return true;
   }
@@ -167,7 +179,10 @@ export class FatDisk {
     this.clusterSize = this.sectorsPerCluster * this.bytesPerSector;
 
     const dataSectors = this.totalSectors - Math.floor(this.dataStart / this.bytesPerSector);
-    this.totalClusters = Math.floor(dataSectors / this.sectorsPerCluster);
+    this.totalClusters = Math.min(
+      Math.floor(dataSectors / this.sectorsPerCluster),
+      Math.floor(this.fatSize * 2 / 3) - 2
+    );
   }
 
   public getFormat(): DiskFormat {
@@ -199,19 +214,13 @@ export class FatDisk {
   // --- FAT12 lánc kezelés ---
 
   private getNextCluster(cluster: number): number {
-    if (cluster < 2 || cluster >= this.totalClusters + 2) return 0xFFF;
-    const fatOffset = this.fatStart + Math.floor(cluster * 1.5);
-    let val: number;
-    if (cluster % 2 === 0) {
-      val = this.data[fatOffset] | ((this.data[fatOffset + 1] & 0x0F) << 8);
-    } else {
-      val = (this.data[fatOffset] >> 4) | (this.data[fatOffset + 1] << 4);
-    }
-    return val;
+    if (cluster < 2 || cluster >= this.fatView.length) return 0xFFF;
+    return this.fatView[cluster];
   }
 
   private setNextCluster(cluster: number, value: number): void {
-    if (cluster < 2) return;
+    if (cluster < 2 || cluster >= this.fatView.length) return;
+    this.fatView[cluster] = value & 0xFFF;
     for (let f = 0; f < this.numFATs; f++) {
       const fatOffset = this.fatStart + f * this.fatSize + Math.floor(cluster * 1.5);
       if (cluster % 2 === 0) {
@@ -229,7 +238,7 @@ export class FatDisk {
     let current = startCluster;
     const visited = new Set<number>();
 
-    while (current >= 2 && current < 0xFF8 && !visited.has(current)) {
+    while (current >= 2 && current < this.fatView.length && !visited.has(current)) {
       visited.add(current);
       chain.push(current);
       current = this.getNextCluster(current);
@@ -899,14 +908,92 @@ export class FatDisk {
     // 2. Rendezés a sortMode szerint minden szinten
     this.sortDefragItems(tree, sortMode);
 
-    // 3. FAT táblák és adatterületek alaphelyzetbe állítása
-    for (let f = 0; f < this.numFATs; f++) {
-      const fatOff = this.fatStart + f * this.fatSize;
-      this.data.subarray(fatOff, fatOff + this.fatSize).fill(0x00);
-      this.data[fatOff] = this.mediaDescriptor;
-      this.data[fatOff + 1] = 0xFF;
-      this.data[fatOff + 2] = 0xFF;
+    this.rebuildFromTree(tree, volumeLabel);
+  }
+
+  /**
+   * Hibátlan szerkezetű lemez felépítése a megmentett fájlokból.
+   * Visszatérési érték: a helyhiány miatt kimaradt gazdátlan töredékek száma.
+   */
+  public loadRescued(bytes: Uint8Array, report: RescueReport, name: string): number {
+    this.load(bytes, name);
+    if (!detectFatGeometry(bytes)!.fromBpb) this.writeBootSector();
+
+    const buildTree = (withLost: boolean): FatDefragItem[] => {
+      const root: FatDefragItem[] = [];
+      const dirs = new Map<string, FatDefragItem[]>([['', root]]);
+      const add = (list: FatDefragItem[], item: FatDefragItem) => {
+        const base = item.name;
+        for (let i = 1; list.some(o => o.name === item.name && o.ext === item.ext); i++) {
+          const suffix = `~${i}`;
+          item.name = base.substring(0, 8 - suffix.length) + suffix;
+        }
+        item.fullName = item.ext ? `${item.name}.${item.ext}` : item.name;
+        item.diskOrder = list.length;
+        list.push(item);
+      };
+      const makeItem = (src: { name: string; ext: string; attr: number; timeVal: number; dateVal: number }, content: Uint8Array): FatDefragItem => ({
+        name: src.name,
+        ext: src.ext,
+        fullName: '',
+        isDirectory: false,
+        isReadOnly: (src.attr & 0x01) !== 0,
+        isHidden: (src.attr & 0x02) !== 0,
+        isSystem: (src.attr & 0x04) !== 0,
+        isArchive: (src.attr & 0x20) !== 0,
+        timeVal: src.timeVal,
+        dateVal: src.dateVal,
+        bytes: content,
+        diskOrder: 0
+      });
+      const ensureDir = (path: string): FatDefragItem[] => {
+        const known = dirs.get(path);
+        if (known) return known;
+        const cut = path.lastIndexOf('/');
+        const parent = ensureDir(cut < 0 ? '' : path.substring(0, cut));
+        const [dirName, dirExt = ''] = path.substring(cut + 1).split('.');
+        const info = report.directories.find(d => d.path === path);
+        const item = makeItem({ name: dirName, ext: dirExt, attr: info?.attr ?? 0x10, timeVal: info?.timeVal ?? 0, dateVal: info?.dateVal ?? 0 }, new Uint8Array(0));
+        item.isDirectory = true;
+        item.children = [];
+        add(parent, item);
+        dirs.set(path, item.children);
+        return item.children;
+      };
+      for (const d of report.directories) ensureDir(d.path);
+      for (const f of report.files) {
+        if (f.status === 'deleted' || (f.status === 'lost' && !withLost)) continue;
+        add(ensureDir(f.dir), makeItem(f, f.bytes));
+      }
+      return root;
+    };
+
+    const lostCount = report.files.filter(f => f.status === 'lost').length;
+    try {
+      this.rebuildFromTree(buildTree(true), report.volumeLabel);
+      return 0;
+    } catch (err) {
+      if (lostCount === 0) throw err;
+      this.rebuildFromTree(buildTree(false), report.volumeLabel);
+      return lostCount;
     }
+  }
+
+  /** A FAT, a gyökérkönyvtár és az adatterület újraírása; hiba esetén az eredeti állapot marad */
+  private rebuildFromTree(tree: FatDefragItem[], volumeLabel: string): void {
+    const backup = new Uint8Array(this.data);
+    try {
+      this.writeTree(tree, volumeLabel);
+    } catch (err) {
+      this.data = backup;
+      this.refreshFatView();
+      throw err;
+    }
+  }
+
+  private writeTree(tree: FatDefragItem[], volumeLabel: string): void {
+    // 3. FAT táblák és adatterületek alaphelyzetbe állítása
+    this.resetFatTables();
 
     // Gyökérkönyvtár törlése 0x00-val
     this.data.subarray(this.rootDirStart, this.rootDirStart + this.rootDirSize).fill(0x00);
@@ -1046,6 +1133,9 @@ export class FatDisk {
   }
 
   private collectDirectoryTree(dirPath: string): FatDefragItem[] {
+    if (dirPath.split('\\').length > 32) {
+      throw new Error('A könyvtárszerkezet sérült (körbe hivatkozó könyvtárak).');
+    }
     const dir = this.getDirectoryBuffer(dirPath);
     const count = Math.floor(dir.bytes.length / 32);
     const items: FatDefragItem[] = [];

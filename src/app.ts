@@ -3,6 +3,7 @@ import { FatDisk } from './fat_disk.js';
 import { UpmFile, FatFileInfo, DiskSystemType, DISK_FORMATS } from './types.js';
 import { SimpleZip } from './zip_writer.js';
 import { CasParser } from './cas_parser.js';
+import { DiskRescue, RescueReport } from './disk_rescue.js';
 
 // Univerzális, kristálytiszta SVG ikonok (nem fognak "i" betűnek kinézni semmilyen böngészőben)
 const ICON_DOWNLOAD = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
@@ -26,6 +27,10 @@ export class UpmApp {
 
   private activeViewerFile: { name: string; user?: number; isCas?: boolean; casInfo?: any; isDirectory?: boolean } | null = null;
   private viewerTab: 'hex' | 'text' | 'cas' = 'hex';
+
+  // A betöltött képfájl eredeti hossza (csonka lemezképnél kisebb a kiegészítettnél)
+  private presentLength: number | undefined = undefined;
+  private rescueReport: RescueReport | null = null;
 
   constructor() {
     this.disk = new UpmDisk();
@@ -71,6 +76,7 @@ export class UpmApp {
           this.disk.createNew(formatId, name);
         }
 
+        this.presentLength = undefined;
         this.selectedFiles.clear();
         this.highlightedBlocks.clear();
         this.sortMode = 'original';
@@ -108,6 +114,11 @@ export class UpmApp {
     if (btnDefragDisk) {
       btnDefragDisk.addEventListener('click', () => this.handleDefrag());
     }
+
+    // Lemezmentés: ellenőrzés, ZIP mentés, javított lemezkép
+    document.getElementById('btn-rescue-disk')?.addEventListener('click', () => this.openRescue());
+    document.getElementById('btn-rescue-zip')?.addEventListener('click', () => this.downloadRescueZip());
+    document.getElementById('btn-rescue-rebuild')?.addEventListener('click', () => this.openRepairedDisk());
 
     // Lemeznév (.IMG / .DSK) átnevezése kattintásra
     const diskTitleEl = document.getElementById('disk-title');
@@ -327,7 +338,11 @@ export class UpmApp {
         const searchInput = document.getElementById('search-filter') as HTMLInputElement;
         if (searchInput) searchInput.value = '';
 
+        this.presentLength = bytes.length;
         this.render();
+
+        // Hibás lemeznél azonnal a mentési lehetőségeket mutatjuk
+        if (DiskRescue.isDamaged(DiskRescue.analyze(bytes))) this.openRescue();
       } catch (err: any) {
         this.showNotification(`Hiba a lemezkép betöltésekor: ${err.message}`, 'error');
       }
@@ -416,7 +431,113 @@ export class UpmApp {
     }
   }
 
+  private analyzeCurrentDisk(): RescueReport {
+    const image = this.activeSystem === 'DOS' ? this.fatDisk.saveImage() : this.disk.saveImage();
+    return DiskRescue.analyze(image, this.presentLength);
+  }
+
+  private currentDiskName(): string {
+    return (this.activeSystem === 'DOS' ? this.fatDisk.getDiskName() : this.disk.getDiskName()) || 'LEMEZ.IMG';
+  }
+
+  public openRescue(): void {
+    try {
+      this.rescueReport = this.analyzeCurrentDisk();
+      this.renderRescueReport(this.rescueReport);
+      this.showModal('modal-rescue');
+    } catch (err: any) {
+      this.showNotification(`Hiba a lemez vizsgálatakor: ${err.message}`, 'error');
+    }
+  }
+
+  private renderRescueReport(report: RescueReport): void {
+    const body = document.getElementById('rescue-body');
+    if (!body) return;
+    const count = (status: string) => report.files.filter(f => f.status === status).length;
+    const damaged = DiskRescue.isDamaged(report);
+    const headline = damaged
+      ? 'A lemez sérült. Módosítás előtt mentsd ki az adatokat!'
+      : 'A lemez szerkezete ép.';
+    const summary = [
+      `${count('ok')} ép`,
+      count('suspect') ? `${count('suspect')} ellenőrizendő` : '',
+      count('partial') ? `${count('partial')} részleges` : '',
+      count('lost') ? `${count('lost')} gazdátlan töredék` : '',
+      count('deleted') ? `${count('deleted')} törölt` : ''
+    ].filter(Boolean).join(', ');
+
+    const badgeClass: Record<string, string> = {
+      ok: 'badge-rw', suspect: 'badge-sys', partial: 'badge-ro', deleted: 'badge-raw', lost: 'badge-text'
+    };
+    const issueIcon: Record<string, string> = { info: 'ℹ️', warning: '⚠️', error: '❌' };
+    const order = ['partial', 'suspect', 'lost', 'deleted', 'ok'];
+    const paths = DiskRescue.archivePaths(report);
+    const rows = [...report.files]
+      .sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status))
+      .map(f => `
+        <tr>
+          <td><span class="badge ${badgeClass[f.status]}">${DiskRescue.statusLabel(f.status)}</span></td>
+          <td class="rescue-path">${this.escapeHtml(paths.get(f)!)}${f.notes.map(n => `<div class="rescue-note">${this.escapeHtml(n)}</div>`).join('')}</td>
+          <td class="rescue-size">${f.bytes.length.toLocaleString()} B</td>
+        </tr>`).join('');
+
+    body.innerHTML = `
+      <div class="rescue-headline ${damaged ? 'rescue-bad' : 'rescue-good'}">${headline}</div>
+      <p class="rescue-summary">${report.files.length} fájl: ${summary}</p>
+      ${report.issues.length ? `<ul class="rescue-issues">${report.issues.map(i => `<li>${issueIcon[i.severity]} ${this.escapeHtml(i.message)}</li>`).join('')}</ul>` : ''}
+      <table class="rescue-table"><tbody>${rows}</tbody></table>
+    `;
+    for (const id of ['btn-rescue-zip', 'btn-rescue-rebuild']) {
+      const btn = document.getElementById(id) as HTMLButtonElement | null;
+      if (btn) btn.disabled = report.files.length === 0;
+    }
+  }
+
+  public downloadRescueZip(): void {
+    const report = this.rescueReport;
+    if (!report) return;
+    const name = this.currentDiskName();
+    const zip = new SimpleZip();
+    for (const [file, path] of DiskRescue.archivePaths(report)) zip.addFile(path, file.bytes);
+    // UTF-8 BOM, hogy a Jegyzettömb is helyesen mutassa az ékezeteket
+    zip.addFile('_JELENTES.TXT', new TextEncoder().encode('\uFEFF' + DiskRescue.textReport(report, name)));
+    this.triggerDownload(`${name.replace(/\.[^/.]+$/, '')}_mentes.zip`, zip.generate());
+    this.showNotification(`${report.files.length} megmentett fájl letöltve a jelentéssel együtt.`, 'success');
+  }
+
+  /** A megmentett fájlokból új, hibátlan szerkezetű lemezképet épít és azt nyitja meg */
+  public openRepairedDisk(): void {
+    const report = this.rescueReport;
+    if (!report) return;
+    try {
+      const name = this.currentDiskName().replace(/(\.[^/.]+)?$/, ext => `_JAVITOTT${ext || '.IMG'}`);
+      const dropped = this.activeSystem === 'DOS'
+        ? this.fatDisk.loadRescued(this.fatDisk.saveImage(), report, name)
+        : this.disk.loadRescued(this.disk.saveImage(), report, name);
+      this.presentLength = undefined;
+      this.rescueReport = null;
+      this.selectedFiles.clear();
+      this.highlightedBlocks.clear();
+      this.hideModal('modal-rescue');
+      this.render();
+      this.showNotification(
+        `Javított lemezkép megnyitva: ${name}. A „Lemez mentése” gombbal töltheted le.` +
+        (dropped > 0 ? ` ${dropped} gazdátlan töredék nem fért rá, ezek csak a ZIP mentésben vannak meg.` : ''),
+        dropped > 0 ? 'warning' : 'success'
+      );
+    } catch (err: any) {
+      this.showNotification(`A javított lemezkép nem készíthető el (${err.message}). Használd a ZIP mentést!`, 'error');
+    }
+  }
+
   public handleDefrag(): void {
+    // Sérült lemezen a defragmentálás véglegesen eldobná a még menthető adatokat
+    if (DiskRescue.isDamaged(this.analyzeCurrentDisk())) {
+      this.openRescue();
+      this.showNotification('Sérült lemez nem defragmentálható: előbb mentsd ki az adatokat, vagy nyisd meg a javított lemezképet.', 'error');
+      return;
+    }
+
     const sortLabels: Record<string, string> = {
       'original': 'Eredeti lemezsorrend',
       'name-asc': 'Név szerint növekvő (A → Z)',

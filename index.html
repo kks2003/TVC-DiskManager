@@ -581,6 +581,19 @@
       z-index: 5;
     }
 
+    /* Lemezmentés jelentés */
+    .rescue-headline { font-size: 15px; font-weight: 700; }
+    .rescue-good { color: var(--accent-tvc-green); }
+    .rescue-bad { color: var(--accent-tvc-red); }
+    .rescue-summary { color: var(--text-muted); margin-bottom: 12px; }
+    .rescue-issues { list-style: none; margin-bottom: 14px; }
+    .rescue-issues li { padding: 4px 0; }
+    .rescue-table { width: 100%; border-collapse: collapse; }
+    .rescue-table td { padding: 6px 8px 6px 0; border-top: 1px solid var(--border-color); vertical-align: top; }
+    .rescue-path { font-family: var(--font-mono); overflow-wrap: anywhere; }
+    .rescue-note { font-family: var(--font-sans); font-size: 12px; color: var(--text-muted); }
+    .rescue-size { text-align: right; white-space: nowrap; }
+
     /* Modális ablakok */
     .modal {
       display: none;
@@ -825,6 +838,10 @@
             🧹 Lemez defragmentálása
           </button>
 
+          <button class="btn btn-secondary" id="btn-rescue-disk" title="Hibás lemez vizsgálata, a menthető fájlok kinyerése és javított lemezkép készítése">
+            🩺 Ellenőrzés és adatmentés
+          </button>
+
           <button class="btn btn-success" id="btn-save-disk">
             💾 Lemez mentése (.IMG / .DSK)
           </button>
@@ -1043,6 +1060,23 @@
         </div>
         <div class="modal-footer">
           <button class="btn btn-secondary modal-close" style="width: auto;">Bezárás</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Lemezmentés modal -->
+    <div id="modal-rescue" class="modal">
+      <div class="modal-backdrop"></div>
+      <div class="modal-content modal-content-lg">
+        <div class="modal-header">
+          <h3>🩺 Lemez ellenőrzése és adatmentés</h3>
+          <button class="modal-close">&times;</button>
+        </div>
+        <div class="modal-body" id="rescue-body"></div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary modal-close" style="width: auto;">Bezárás</button>
+          <button class="btn btn-secondary" id="btn-rescue-rebuild" style="width: auto;" title="Új, hibátlan szerkezetű lemezkép a megmentett fájlokból (törölt fájlok nélkül)">🔧 Javított lemezkép megnyitása</button>
+          <button class="btn btn-primary" id="btn-rescue-zip" style="width: auto;">⬇️ Megmentett fájlok letöltése (ZIP)</button>
         </div>
       </div>
     </div>
@@ -1495,6 +1529,974 @@ class SimpleZip {
     }
 }
 
+      const LOST_DIR = 'TALALT';
+const MISSING_FILL = 0x00;
+// --- Közös segédfüggvények ---
+function rescueIsConstant(data) {
+    for (let i = 1; i < data.length; i++) {
+        if (data[i] !== data[0])
+            return false;
+    }
+    return true;
+}
+function rescueIsNameChar(c) {
+    return c >= 0x20 && c !== 0x7F && !'"*+,/:;<=>?[\\]|'.includes(String.fromCharCode(c));
+}
+/** 8+3 név ellenőrzése: érvényes karakterek, és szóköz után már csak szóköz állhat */
+function rescueIsValidName(raw, off, mask, allowLower) {
+    for (const [from, len] of [[0, 8], [8, 3]]) {
+        let ended = false;
+        for (let i = 0; i < len; i++) {
+            const c = raw[off + from + i] & mask;
+            if (c === 0x20) {
+                if (from === 0 && i === 0)
+                    return false;
+                ended = true;
+            }
+            else {
+                if (ended || c === 0x2E || !rescueIsNameChar(c))
+                    return false;
+                if (!allowLower && c >= 0x61 && c <= 0x7A)
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+function rescueReadName(raw, off, len, mask) {
+    let s = '';
+    for (let i = 0; i < len; i++)
+        s += String.fromCharCode(raw[off + i] & mask);
+    return s.trim();
+}
+function rescueFullName(name, ext) {
+    return ext ? `${name}.${ext}` : name;
+}
+/** Számtartomány-lista rövid szöveges alakja, pl. "12–15, 20" */
+function rescueRanges(list) {
+    const out = [];
+    for (let i = 0; i < list.length;) {
+        let j = i;
+        while (j + 1 < list.length && list[j + 1] === list[j] + 1)
+            j++;
+        out.push(i === j ? `${list[i]}` : `${list[i]}–${list[j]}`);
+        i = j + 1;
+    }
+    return out.length > 12 ? `${out.slice(0, 12).join(', ')} …` : out.join(', ');
+}
+/** Az UPM katalógus élő bejegyzései közül hány értelmes, illetve hány hibás */
+function rescueUpmDirectoryQuality(bytes) {
+    let valid = 0;
+    let bad = 0;
+    const dirStart = 4 * 9 * 512;
+    for (let i = 0; i < 128; i++) {
+        const off = dirStart + i * 32;
+        if (off + 32 > bytes.length)
+            break;
+        if (bytes[off] === 0xE5)
+            continue;
+        if (bytes[off] <= 15 && rescueIsValidName(bytes, off + 1, 0x7F, false) &&
+            bytes[off + 12] < 32 && bytes[off + 15] <= 128)
+            valid++;
+        else
+            bad++;
+    }
+    return { valid, bad };
+}
+// --- FAT12 felismerés ---
+function fatIsValidDirEntry(buf, off, geo) {
+    const attr = buf[off + 11];
+    if ((attr & 0xC0) !== 0 || attr === 0x0F)
+        return false;
+    if ((attr & 0x18) === 0x18)
+        return false;
+    const cluster = buf[off + 26] | (buf[off + 27] << 8);
+    const size = (buf[off + 28] | (buf[off + 29] << 8) | (buf[off + 30] << 16) | (buf[off + 31] << 24)) >>> 0;
+    if ((attr & 0x08) !== 0) {
+        if (cluster !== 0 || size !== 0)
+            return false;
+        for (let i = 0; i < 11; i++)
+            if (buf[off + i] < 0x20)
+                return false;
+        return true;
+    }
+    if (!rescueIsValidName(buf, off, 0xFF, true))
+        return false;
+    if (cluster === 1 || cluster >= fatClusterLimit(geo))
+        return false;
+    if ((attr & 0x10) !== 0)
+        return cluster >= 2;
+    if (size > geo.totalSectors * geo.bytesPerSector)
+        return false;
+    return cluster !== 0 || size === 0;
+}
+/** Az első érvénytelen klaszterszám */
+function fatClusterLimit(geo) {
+    const system = geo.reservedSectors + geo.numFATs * geo.sectorsPerFAT +
+        Math.ceil(geo.rootEntries * 32 / geo.bytesPerSector);
+    const byDisk = Math.floor((geo.totalSectors - system) / geo.sectorsPerCluster) + 2;
+    return Math.min(byDisk, Math.floor(geo.sectorsPerFAT * geo.bytesPerSector * 2 / 3));
+}
+function fatReadBpb(bytes) {
+    if (bytes.length < 512)
+        return null;
+    const u16 = (o) => bytes[o] | (bytes[o + 1] << 8);
+    const geo = {
+        bytesPerSector: u16(11),
+        sectorsPerCluster: bytes[13],
+        reservedSectors: u16(14),
+        numFATs: bytes[16],
+        rootEntries: u16(17),
+        totalSectors: u16(19),
+        mediaDescriptor: bytes[21],
+        sectorsPerFAT: u16(22),
+        sectorsPerTrack: u16(24),
+        heads: u16(26),
+        fromBpb: true
+    };
+    if (geo.bytesPerSector !== 512)
+        return null;
+    if (![1, 2, 4].includes(geo.sectorsPerCluster))
+        return null;
+    if (geo.reservedSectors < 1 || geo.reservedSectors > 32)
+        return null;
+    if (geo.numFATs !== 1 && geo.numFATs !== 2)
+        return null;
+    if (geo.rootEntries < 16 || geo.rootEntries > 512)
+        return null;
+    if (geo.totalSectors < 320 || geo.totalSectors > 5760)
+        return null;
+    if (geo.mediaDescriptor < 0xF0)
+        return null;
+    if (geo.sectorsPerFAT < 1 || geo.sectorsPerFAT > 12)
+        return null;
+    if (geo.sectorsPerTrack < 1 || geo.sectorsPerTrack > 36)
+        geo.sectorsPerTrack = 9;
+    if (geo.heads < 1 || geo.heads > 2)
+        geo.heads = 2;
+    return geo;
+}
+function fatStandardGeometry(totalSectors) {
+    const big = totalSectors > 720;
+    return {
+        bytesPerSector: 512,
+        sectorsPerCluster: 2,
+        reservedSectors: 1,
+        numFATs: 2,
+        rootEntries: 112,
+        totalSectors,
+        mediaDescriptor: big ? 0xF9 : 0xF8,
+        sectorsPerFAT: big ? 3 : 2,
+        sectorsPerTrack: 9,
+        heads: 2,
+        fromBpb: false
+    };
+}
+/**
+ * Mennyire hihető, hogy a lemez ezzel a felépítéssel FAT12?
+ * A FAT 3. bájtja szándékosan nem számít: a VT-DOS 1.2 "F9 FF 0F" kezdetű FAT-ot is ír,
+ * és az 55 AA boot szignatúrát sem teszi ki.
+ */
+function fatScoreGeometry(bytes, geo) {
+    let score = 0;
+    for (let f = 0; f < geo.numFATs; f++) {
+        const off = (geo.reservedSectors + f * geo.sectorsPerFAT) * geo.bytesPerSector;
+        if (off + 2 <= bytes.length && bytes[off] >= 0xF0 && bytes[off + 1] === 0xFF && (bytes[off + 2] & 0x0F) === 0x0F) {
+            score += rescueIsConstant(bytes.subarray(off, off + 512)) ? 0 : 2;
+        }
+    }
+    const rootStart = (geo.reservedSectors + geo.numFATs * geo.sectorsPerFAT) * geo.bytesPerSector;
+    let valid = 0;
+    let bad = 0;
+    for (let i = 0; i < geo.rootEntries; i++) {
+        const off = rootStart + i * 32;
+        if (off + 32 > bytes.length)
+            break;
+        if (bytes[off] === 0x00 || bytes[off] === 0xE5)
+            continue;
+        if (fatIsValidDirEntry(bytes, off, geo))
+            valid++;
+        else
+            bad++;
+    }
+    if (valid > bad)
+        score += Math.min(3, valid);
+    return score;
+}
+function detectFatGeometry(bytes) {
+    const bpb = fatReadBpb(bytes);
+    if (bpb) {
+        const signed = bytes[510] === 0x55 && bytes[511] === 0xAA;
+        if (signed || fatScoreGeometry(bytes, bpb) >= 2)
+            return bpb;
+    }
+    // Sérült boot szektor: a szabványos felépítéseket próbáljuk végig
+    const upm = rescueUpmDirectoryQuality(bytes);
+    if (upm.valid > upm.bad)
+        return null;
+    let best = null;
+    let bestScore = 2;
+    for (const total of bytes.length > 368640 ? [1440] : [720, 1440]) {
+        const geo = fatStandardGeometry(total);
+        const score = fatScoreGeometry(bytes, geo);
+        if (score > bestScore) {
+            best = geo;
+            bestScore = score;
+        }
+    }
+    if (best) {
+        for (let f = 0; f < best.numFATs; f++) {
+            const media = bytes[(best.reservedSectors + f * best.sectorsPerFAT) * 512];
+            if (media >= 0xF0 && bytes[(best.reservedSectors + f * best.sectorsPerFAT) * 512 + 1] === 0xFF) {
+                best.mediaDescriptor = media;
+                break;
+            }
+        }
+    }
+    return best;
+}
+/** A képfájl névleges méretűre egészítése (csonka képfájl), hogy a hiányzó rész is címezhető legyen */
+function padImage(bytes, size, fill = MISSING_FILL) {
+    const out = new Uint8Array(Math.max(size, bytes.length));
+    out.fill(fill, bytes.length);
+    out.set(bytes);
+    return out;
+}
+function fatEntry(bytes, fatStart, cluster) {
+    const o = fatStart + Math.floor(cluster * 1.5);
+    const v = (bytes[o] || 0) | ((bytes[o + 1] || 0) << 8);
+    return cluster % 2 === 0 ? v & 0xFFF : v >> 4;
+}
+/**
+ * A FAT másolatok összefésülése: ahol eltérnek, a kevésbé sérült szektorú másolat értéke nyer.
+ */
+function mergeFatTables(bytes, geo) {
+    const limit = fatClusterLimit(geo);
+    const entries = new Uint16Array(limit);
+    const differing = [];
+    const badSectors = [];
+    const starts = [];
+    for (let f = 0; f < geo.numFATs; f++) {
+        starts.push((geo.reservedSectors + f * geo.sectorsPerFAT) * geo.bytesPerSector);
+    }
+    const isValid = (v) => v === 0 || (v >= 2 && v < limit) || v >= 0xFF7;
+    // Másolatonként és szektoronként a hibapontok
+    const penalties = starts.map((start, f) => {
+        const list = [];
+        for (let s = 0; s < geo.sectorsPerFAT; s++) {
+            const secOff = start + s * geo.bytesPerSector;
+            const from = Math.max(2, Math.ceil(s * geo.bytesPerSector / 1.5));
+            const to = Math.min(limit, Math.floor(((s + 1) * geo.bytesPerSector - 1) / 1.5));
+            let invalid = 0;
+            for (let c = from; c < to; c++)
+                if (!isValid(fatEntry(bytes, start, c)))
+                    invalid++;
+            const sector = bytes.subarray(secOff, secOff + geo.bytesPerSector);
+            if (invalid > 0)
+                badSectors.push(`${f + 1}. FAT ${s + 1}. szektor (${invalid} hibás bejegyzés)`);
+            // A csupa azonos bájt jellemzően kiolvashatatlan szektor kitöltése
+            list.push(invalid + (sector.length === 0 || rescueIsConstant(sector) ? 1 : 0));
+        }
+        return list;
+    });
+    for (let c = 0; c < limit; c++) {
+        const values = starts.map(s => fatEntry(bytes, s, c));
+        let pick = 0;
+        if (values.length > 1 && values[0] !== values[1]) {
+            if (c >= 2)
+                differing.push(c);
+            const sec = Math.floor(Math.floor(c * 1.5) / geo.bytesPerSector);
+            if (isValid(values[0]) !== isValid(values[1]))
+                pick = isValid(values[0]) ? 0 : 1;
+            else if (penalties[1][sec] < penalties[0][sec])
+                pick = 1;
+        }
+        entries[c] = values[pick];
+    }
+    return { entries, differing, badSectors };
+}
+// --- Gazdátlan adatok kimentése ---
+/** Egybefüggő, gazdátlan adatterület fájlokra bontása a felismerhető CAS fejlécek mentén */
+function rescueCarve(data, unitSize) {
+    const out = [];
+    const isCasStart = (off) => {
+        if (off + 128 > data.length)
+            return false;
+        if ((data[off] !== 0x11 && data[off] !== 0x01) || data[off + 1] > 1)
+            return false;
+        for (let i = 6; i < 128; i++)
+            if (data[off + i] !== 0)
+                return false;
+        return CasParser.parse(data.subarray(off)) !== null;
+    };
+    let pos = 0;
+    while (pos < data.length) {
+        let end = pos + unitSize;
+        while (end < data.length && !isCasStart(end))
+            end += unitSize;
+        if (isCasStart(pos)) {
+            const exact = CasParser.parse(data.subarray(pos)).exactLength;
+            if (pos + exact <= end) {
+                out.push({ ext: 'CAS', bytes: data.slice(pos, pos + exact), notes: ['A CAS fejléc alapján felismert fájl.'] });
+                const next = pos + Math.ceil(exact / unitSize) * unitSize;
+                if (next < end && !rescueIsConstant(data.subarray(next, end))) {
+                    out.push({ ext: 'BIN', bytes: data.slice(next, end), notes: ['Ismeretlen eredetű töredék.'] });
+                }
+            }
+            else {
+                out.push({ ext: 'CAS', bytes: data.slice(pos, end), notes: [`CAS töredék: a fejléc szerint ${exact} bájtos, de csak ${end - pos} bájt van meg.`] });
+            }
+        }
+        else if (!rescueIsConstant(data.subarray(pos, end))) {
+            out.push({ ext: 'BIN', bytes: data.slice(pos, end), notes: ['Ismeretlen eredetű töredék.'] });
+        }
+        pos = end;
+    }
+    return out;
+}
+/** A tartalomból kiolvasható gyanús jelek */
+function rescueCheckContent(file) {
+    const { bytes } = file;
+    const suspicious = [];
+    const sectors = Math.ceil(bytes.length / 512);
+    for (let s = 0; s + 1 < sectors; s++) {
+        const sec = bytes.subarray(s * 512, (s + 1) * 512);
+        if ((sec[0] === 0xE5 || sec[0] === 0xF6) && rescueIsConstant(sec))
+            suspicious.push(s + 1);
+    }
+    if (suspicious.length > 0) {
+        file.notes.push(`Formázási mintával (E5/F6) kitöltött szektor a fájl belsejében: ${rescueRanges(suspicious)}. Lehet eredeti tartalom is, de érdemes ellenőrizni.`);
+        if (file.status === 'ok')
+            file.status = 'suspect';
+    }
+    if (file.ext.toUpperCase() === 'CAS' && bytes.length >= 128) {
+        const cas = CasParser.parse(bytes);
+        if (!cas) {
+            file.notes.push('A CAS fejléc hiányzik vagy sérült.');
+            if (file.status === 'ok')
+                file.status = 'suspect';
+        }
+        else if (cas.exactLength > bytes.length) {
+            file.notes.push(`A CAS fejléc szerint ${cas.exactLength} bájtosnak kellene lennie, de csak ${bytes.length} bájt.`);
+            if (file.status === 'ok')
+                file.status = 'suspect';
+        }
+    }
+}
+class FatRescuer {
+    bytes;
+    presentLength;
+    geo;
+    fat;
+    limit;
+    clusterSize;
+    dataStart;
+    owner = new Map();
+    crossLinked = new Set();
+    visitedDirs = new Set();
+    live = [];
+    deleted = [];
+    report = { system: 'DOS', issues: [], files: [], directories: [], volumeLabel: '' };
+    constructor(bytes, geo, presentLength) {
+        this.geo = geo;
+        this.presentLength = presentLength;
+        this.bytes = padImage(bytes, geo.totalSectors * geo.bytesPerSector);
+        this.limit = fatClusterLimit(geo);
+        this.clusterSize = geo.sectorsPerCluster * geo.bytesPerSector;
+        this.dataStart = (geo.reservedSectors + geo.numFATs * geo.sectorsPerFAT) * geo.bytesPerSector + geo.rootEntries * 32;
+        const merged = mergeFatTables(this.bytes, geo);
+        this.fat = merged.entries;
+        if (!geo.fromBpb) {
+            this.issue('error', 'A boot szektor sérült: a lemez felépítését a tartalmából kellett kikövetkeztetni.');
+        }
+        else {
+            const signed = this.bytes[510] === 0x55 && this.bytes[511] === 0xAA;
+            const fatOff = geo.reservedSectors * 512;
+            if (!signed && this.bytes[fatOff + 2] !== 0xFF) {
+                this.issue('info', 'Nem szabványos FAT-azonosító (VT-DOS 1.2 formázás). Az adatokat nem érinti.');
+            }
+        }
+        const nominal = geo.totalSectors * geo.bytesPerSector;
+        if (this.presentLength < nominal) {
+            this.issue('error', `Csonka képfájl: ${this.presentLength} bájt a szükséges ${nominal} helyett, a vége hiányzik.`);
+        }
+        for (const s of merged.badSectors)
+            this.issue('error', `Sérült FAT: ${s}.`);
+        if (merged.differing.length > 0) {
+            this.issue('error', `A két FAT másolat ${merged.differing.length} bejegyzésben eltér (klaszter: ${rescueRanges(merged.differing)}); mindenhol az épebb másolatot használtam.`);
+        }
+    }
+    issue(severity, message) {
+        this.report.issues.push({ severity, message });
+    }
+    clusterData(cluster) {
+        const off = this.dataStart + (cluster - 2) * this.clusterSize;
+        return this.bytes.subarray(off, off + this.clusterSize);
+    }
+    isTruncated(cluster) {
+        return this.dataStart + (cluster - 1) * this.clusterSize > this.presentLength;
+    }
+    /** Lánc követése, amíg értelmes; problem: miért szakadt meg */
+    follow(start) {
+        const chain = [];
+        const seen = new Set();
+        let c = start;
+        while (true) {
+            if (c < 2 || c >= this.limit)
+                return { chain, problem: `érvénytelen klaszterszám (${c})` };
+            if (seen.has(c))
+                return { chain, problem: `önmagába visszatérő lánc (${c}. klaszter)` };
+            seen.add(c);
+            chain.push(c);
+            const next = this.fat[c];
+            if (next >= 0xFF8)
+                return { chain, problem: '' };
+            if (next === 0)
+                return { chain, problem: `a lánc szabad klaszterre fut (${c}. után)` };
+            if (next === 0xFF7)
+                return { chain, problem: `hibásnak jelölt klaszter (${c}. után)` };
+            c = next;
+        }
+    }
+    claim(cluster, who) {
+        if (this.owner.has(cluster) && this.owner.get(cluster) !== who)
+            this.crossLinked.add(cluster);
+        else
+            this.owner.set(cluster, who);
+    }
+    /** Folytatás keresése megszakadt láncnál: a közvetlenül következő gazdátlan klaszterek */
+    extend(chain, needed, who) {
+        let added = 0;
+        while (chain.length > 0 && chain.length < needed) {
+            const next = chain[chain.length - 1] + 1;
+            if (next >= this.limit || this.owner.has(next))
+                break;
+            if (rescueIsConstant(this.clusterData(next)) && this.fat[next] === 0)
+                break;
+            this.owner.set(next, who);
+            chain.push(next);
+            added++;
+        }
+        return added;
+    }
+    looksLikeDirectory(cluster) {
+        const d = this.clusterData(cluster);
+        return rescueReadName(d, 0, 11, 0xFF) === '.' && (d[11] & 0x10) !== 0 &&
+            rescueReadName(d, 32, 11, 0xFF) === '..' && (d[43] & 0x10) !== 0;
+    }
+    walkDirectory(buf, path) {
+        let afterEnd = false;
+        let bad = 0;
+        for (let off = 0; off + 32 <= buf.length; off += 32) {
+            if (buf[off] === 0x00) {
+                afterEnd = true;
+                continue;
+            }
+            const isDeleted = buf[off] === 0xE5;
+            const raw = buf.slice(off, off + 32);
+            if (isDeleted) {
+                if (rescueIsConstant(raw))
+                    continue;
+                raw[0] = 0x5F; // '_' : a név első betűje törléskor elvész
+            }
+            if (raw[0] === 0x2E && (raw[11] & 0x10) !== 0)
+                continue; // . és ..
+            if (raw[11] === 0x0F)
+                continue; // hosszú fájlnév
+            if (!fatIsValidDirEntry(raw, 0, this.geo)) {
+                if (!isDeleted)
+                    bad++;
+                continue;
+            }
+            if ((raw[11] & 0x08) !== 0) {
+                if (!isDeleted && !afterEnd && path === '' && !this.report.volumeLabel) {
+                    this.report.volumeLabel = rescueReadName(raw, 0, 11, 0xFF);
+                }
+                continue;
+            }
+            const name = rescueReadName(raw, 0, 8, 0xFF);
+            const ext = rescueReadName(raw, 8, 3, 0xFF);
+            const firstCluster = raw[26] | (raw[27] << 8);
+            const size = (raw[28] | (raw[29] << 8) | (raw[30] << 16) | (raw[31] << 24)) >>> 0;
+            const timeVal = raw[22] | (raw[23] << 8);
+            const dateVal = raw[24] | (raw[25] << 8);
+            const full = path ? `${path}/${rescueFullName(name, ext)}` : rescueFullName(name, ext);
+            if ((raw[11] & 0x10) !== 0) {
+                if (!isDeleted)
+                    this.enterDirectory(firstCluster, full, raw[11], timeVal, dateVal);
+                continue;
+            }
+            const entry = {
+                firstCluster,
+                size,
+                file: {
+                    dir: path, user: 0, name, ext, attr: raw[11], timeVal, dateVal,
+                    bytes: new Uint8Array(0), status: isDeleted ? 'deleted' : 'ok', notes: []
+                }
+            };
+            if (afterEnd && !isDeleted) {
+                entry.file.notes.push('A könyvtár végjele utáni bejegyzésből került elő.');
+                entry.file.status = 'suspect';
+            }
+            (isDeleted ? this.deleted : this.live).push(entry);
+        }
+        if (bad > 0)
+            this.issue('error', `${bad} értelmezhetetlen bejegyzés a(z) ${path || 'gyökér'} könyvtárban (kihagyva).`);
+    }
+    enterDirectory(cluster, path, attr, timeVal, dateVal) {
+        if (this.visitedDirs.has(cluster)) {
+            this.issue('error', `A(z) ${path} könyvtár egy már bejárt könyvtárra mutat vissza (kihagyva).`);
+            return;
+        }
+        this.visitedDirs.add(cluster);
+        this.report.directories.push({ path, attr, timeVal, dateVal });
+        const { chain, problem } = this.follow(cluster);
+        const who = `${path}/`;
+        const usable = [];
+        for (const c of chain) {
+            if (this.owner.has(c) || (c !== cluster && this.looksLikeDirectory(c))) {
+                this.issue('error', `A(z) ${path} könyvtár lánca idegen klaszterre téved (${c}.).`);
+                break;
+            }
+            this.claim(c, who);
+            usable.push(c);
+        }
+        if (problem)
+            this.issue('error', `A(z) ${path} könyvtár lánca sérült: ${problem}. Hiányozhatnak belőle fájlok.`);
+        if (!this.looksLikeDirectory(cluster)) {
+            this.issue('error', `A(z) ${path} könyvtár első klasztere (${cluster}.) sérült, elveszhettek bejegyzések.`);
+        }
+        const buf = new Uint8Array(usable.length * this.clusterSize);
+        usable.forEach((c, i) => buf.set(this.clusterData(c), i * this.clusterSize));
+        this.walkDirectory(buf, path);
+    }
+    readChains(entries) {
+        const work = entries.map(e => {
+            const who = `${e.file.dir}/${rescueFullName(e.file.name, e.file.ext)}#${e.firstCluster}`;
+            const needed = Math.ceil(e.size / this.clusterSize);
+            if (e.firstCluster === 0)
+                return { e, who, needed, chain: [], problem: '' };
+            const res = this.follow(e.firstCluster);
+            for (const c of res.chain)
+                this.claim(c, who);
+            return { e, who, needed, ...res };
+        });
+        // A pótlás csak azután jöhet, hogy minden ismert lánc lefoglalta a sajátját
+        for (const { e, who, needed, chain, problem } of work) {
+            const { file } = e;
+            const degrade = (note) => { file.notes.push(note); file.status = 'partial'; };
+            let size = e.size;
+            if (size === 0 && chain.length > 0) {
+                size = chain.length * this.clusterSize;
+                file.notes.push('A könyvtárban 0 méret szerepelt, a méret a lefoglalt klaszterekből származik.');
+                file.status = 'suspect';
+            }
+            else if (chain.length > needed) {
+                file.notes.push(`A lánc hosszabb (${chain.length}) a méretből adódónál (${needed} klaszter).`);
+                if (file.status === 'ok')
+                    file.status = 'suspect';
+            }
+            if (chain.length < needed) {
+                const had = chain.length;
+                const added = this.extend(chain, needed, who);
+                degrade(`Megszakadt klaszterlánc${problem ? `: ${problem}` : ''}; ${had} / ${needed} klaszter volt meg.`);
+                if (added > 0)
+                    file.notes.push(`${added} klaszter a közvetlenül következő gazdátlan területről pótolva (feltételezés).`);
+                if (chain.length < needed)
+                    file.notes.push(`${needed - chain.length} klaszter hiányzik, helyükön nullák állnak.`);
+            }
+            else if (problem) {
+                file.notes.push(`Hibás lánczárás: ${problem}; a méret szerinti tartalom megvan.`);
+                if (file.status === 'ok')
+                    file.status = 'suspect';
+            }
+            const used = chain.slice(0, Math.ceil(size / this.clusterSize));
+            const shared = used.filter(c => this.crossLinked.has(c));
+            if (shared.length > 0)
+                degrade(`Más fájllal közös klaszter (keresztkapcsolódás): ${rescueRanges(shared)}.`);
+            const missing = used.filter(c => this.isTruncated(c));
+            if (missing.length > 0)
+                degrade(`A képfájl csonkasága miatt hiányzó klaszter: ${rescueRanges(missing)}.`);
+            const out = new Uint8Array(size);
+            out.fill(MISSING_FILL);
+            used.forEach((c, i) => out.set(this.clusterData(c).subarray(0, Math.min(this.clusterSize, size - i * this.clusterSize)), i * this.clusterSize));
+            file.bytes = out;
+            rescueCheckContent(file);
+            this.report.files.push(file);
+        }
+    }
+    recoverOrphanDirectories() {
+        let n = 0;
+        for (let c = 2; c < this.limit; c++) {
+            if (this.owner.has(c) || !this.looksLikeDirectory(c) || this.fat[c] === 0)
+                continue;
+            if (!this.report.directories.some(d => d.path === LOST_DIR)) {
+                this.report.directories.push({ path: LOST_DIR, attr: 0x10, timeVal: 0, dateVal: 0 });
+            }
+            const path = `${LOST_DIR}/DIR${String(++n).padStart(4, '0')}`;
+            this.issue('error', `Gazdátlan könyvtár előkerült a(z) ${c}. klaszterből: ${path}.`);
+            this.enterDirectory(c, path, 0x10, 0, 0);
+        }
+    }
+    recoverDeleted() {
+        let zeroed = 0;
+        for (const e of this.deleted) {
+            const needed = Math.ceil(e.size / this.clusterSize);
+            if (needed === 0)
+                continue;
+            const chain = [];
+            for (let c = e.firstCluster; chain.length < needed && c < this.limit; c++) {
+                if (!this.owner.has(c) && this.fat[c] === 0)
+                    chain.push(c);
+                else if (c === e.firstCluster)
+                    break;
+            }
+            if (chain.length < needed) {
+                zeroed++;
+                continue;
+            }
+            const out = new Uint8Array(e.size);
+            chain.forEach((c, i) => out.set(this.clusterData(c).subarray(0, Math.min(this.clusterSize, e.size - i * this.clusterSize)), i * this.clusterSize));
+            if (rescueIsConstant(out)) {
+                zeroed++;
+                continue;
+            }
+            for (const c of chain)
+                this.owner.set(c, 'deleted');
+            e.file.bytes = out;
+            e.file.notes.push('Törölt fájl; a név első betűje elveszett, a tartalom az egymást követő szabad klaszterekből való (feltételezés).');
+            rescueCheckContent(e.file);
+            this.report.files.push(e.file);
+        }
+        if (zeroed > 0)
+            this.issue('info', `${zeroed} törölt fájl tartalma már nem állítható vissza (felülírták vagy kinullázták).`);
+    }
+    addLost(bytes, unallocated) {
+        for (const part of rescueCarve(bytes, this.clusterSize)) {
+            const n = this.report.files.filter(f => f.name.startsWith('LOST')).length + 1;
+            this.report.files.push({
+                dir: LOST_DIR, user: 0, name: `LOST${String(n).padStart(4, '0')}`, ext: part.ext,
+                attr: 0x20, timeVal: 0, dateVal: 0, bytes: part.bytes, status: 'lost',
+                notes: [...part.notes, unallocated ? 'Szabadnak jelölt területről.' : 'Lefoglalt, de egyetlen könyvtárban sem szereplő lánc.']
+            });
+        }
+    }
+    recoverLostChains() {
+        const targets = new Set();
+        const lost = [];
+        for (let c = 2; c < this.limit; c++) {
+            if (this.owner.has(c) || this.fat[c] === 0 || this.fat[c] === 0xFF7)
+                continue;
+            lost.push(c);
+            targets.add(this.fat[c]);
+        }
+        if (lost.length > 0)
+            this.issue('error', `${lost.length} lefoglalt, de gazdátlan klaszter: ${rescueRanges(lost)}.`);
+        // Először a láncfejek, utána az esetleges körök maradéka
+        for (const c of [...lost.filter(x => !targets.has(x)), ...lost]) {
+            if (this.owner.has(c))
+                continue;
+            const chain = [];
+            for (const x of this.follow(c).chain) {
+                if (this.owner.has(x))
+                    break;
+                this.owner.set(x, 'lost');
+                chain.push(x);
+            }
+            this.addLost(this.join(chain), false);
+        }
+        // Szabadnak jelölt, de adatot tartalmazó területek
+        let run = [];
+        for (let c = 2; c <= this.limit; c++) {
+            const hasData = c < this.limit && !this.owner.has(c) && !this.isTruncated(c) && !rescueIsConstant(this.clusterData(c));
+            if (hasData) {
+                run.push(c);
+                continue;
+            }
+            if (run.length > 0)
+                this.addLost(this.join(run), true);
+            run = [];
+        }
+    }
+    join(chain) {
+        const buf = new Uint8Array(chain.length * this.clusterSize);
+        chain.forEach((c, i) => buf.set(this.clusterData(c), i * this.clusterSize));
+        return buf;
+    }
+    run() {
+        const rootStart = this.dataStart - this.geo.rootEntries * 32;
+        this.walkDirectory(this.bytes.subarray(rootStart, this.dataStart), '');
+        this.recoverOrphanDirectories();
+        this.readChains(this.live);
+        const bad = [];
+        for (let c = 2; c < this.limit; c++)
+            if (this.fat[c] === 0xFF7)
+                bad.push(c);
+        if (bad.length > 0)
+            this.issue('warning', `Hibásnak jelölt klaszter a FAT-ban: ${rescueRanges(bad)}.`);
+        this.recoverDeleted();
+        this.recoverLostChains();
+        return this.report;
+    }
+}
+function rescueUpm(input, presentLength) {
+    const report = { system: 'UPM', issues: [], files: [], directories: [], volumeLabel: '' };
+    const fmt = detectUpmFormat(input);
+    const bytes = padImage(input, fmt.totalSize);
+    if (presentLength < fmt.totalSize) {
+        report.issues.push({ severity: 'error', message: `Csonka képfájl: ${presentLength} bájt a szükséges ${fmt.totalSize} helyett, a vége hiányzik.` });
+    }
+    const start = fmt.trackOffset * fmt.sectorsPerTrack * fmt.bytesPerSector;
+    const owner = new Map();
+    const crossLinked = new Set();
+    const blockData = (b) => bytes.subarray(start + b * fmt.blockSize, start + (b + 1) * fmt.blockSize);
+    const truncated = (b) => start + (b + 1) * fmt.blockSize > presentLength;
+    const groups = new Map();
+    const deletedGroups = new Map();
+    let badEntries = 0;
+    for (let i = 0; i < fmt.maxDirEntries; i++) {
+        const raw = bytes.subarray(start + i * 32, start + (i + 1) * 32);
+        const deleted = raw[0] === 0xE5;
+        if (rescueIsConstant(raw)) {
+            if (!deleted)
+                badEntries++;
+            continue;
+        }
+        const ok = (deleted || raw[0] <= 15) && rescueIsValidName(raw, 1, 0x7F, true) && raw[12] < 32 && raw[14] < 16 && raw[15] <= 128;
+        if (!ok) {
+            if (!deleted)
+                badEntries++;
+            continue;
+        }
+        const blocks = [];
+        for (let b = 0; b < 8; b++)
+            blocks.push(raw[16 + b * 2] | (raw[17 + b * 2] << 8));
+        const ent = {
+            user: deleted ? 0 : raw[0],
+            name: rescueReadName(raw, 1, 8, 0x7F),
+            ext: rescueReadName(raw, 9, 3, 0x7F),
+            attr: (raw[9] & 0x80 ? 0x01 : 0) | (raw[10] & 0x80 ? 0x04 : 0),
+            index: raw[12] + 32 * raw[14],
+            rc: raw[15],
+            blocks
+        };
+        const map = deleted ? deletedGroups : groups;
+        const key = `${ent.user}:${ent.name}.${ent.ext}`;
+        if (!map.has(key))
+            map.set(key, []);
+        map.get(key).push(ent);
+    }
+    if (badEntries > 0)
+        report.issues.push({ severity: 'error', message: `${badEntries} értelmezhetetlen katalógusbejegyzés (kihagyva).` });
+    for (const [key, exts] of groups) {
+        for (const ent of exts) {
+            for (const b of ent.blocks) {
+                if (b < fmt.dirBlocks || b >= fmt.totalBlocks)
+                    continue;
+                if (owner.has(b))
+                    crossLinked.add(b);
+                else
+                    owner.set(b, key);
+            }
+        }
+    }
+    const build = (exts, deleted) => {
+        exts.sort((a, b) => a.index - b.index);
+        const first = exts[0];
+        const last = exts[exts.length - 1];
+        const file = {
+            dir: '', user: first.user, name: first.name, ext: first.ext, attr: first.attr, timeVal: 0, dateVal: 0,
+            bytes: new Uint8Array(0), status: deleted ? 'deleted' : 'ok', notes: []
+        };
+        const degrade = (note) => { file.notes.push(note); if (!deleted)
+            file.status = 'partial'; };
+        const extentSize = 8 * fmt.blockSize;
+        // Hihetetlenül nagy extent sorszám nem foglalhat óriási puffert
+        if ((last.index + 1) * extentSize > fmt.totalSize)
+            return null;
+        const out = new Uint8Array(last.index * extentSize + last.rc * 128);
+        out.fill(MISSING_FILL);
+        const present = new Set();
+        const badPtr = [];
+        const shared = [];
+        const cut = [];
+        let holes = 0;
+        for (const ent of exts) {
+            if (present.has(ent.index)) {
+                degrade(`Kétszer szereplő ${ent.index}. extent; az első példányt használtam.`);
+                continue;
+            }
+            present.add(ent.index);
+            const records = ent === last ? ent.rc : 128;
+            for (let i = 0; i < Math.ceil(records / 16); i++) {
+                const b = ent.blocks[i];
+                const pos = ent.index * extentSize + i * fmt.blockSize;
+                if (b === 0) {
+                    holes++;
+                    continue;
+                }
+                if (b < fmt.dirBlocks || b >= fmt.totalBlocks) {
+                    badPtr.push(b);
+                    continue;
+                }
+                if (!deleted && crossLinked.has(b))
+                    shared.push(b);
+                if (deleted && owner.has(b))
+                    return null; // azóta felülírták
+                if (truncated(b))
+                    cut.push(b);
+                out.set(blockData(b).subarray(0, Math.min(fmt.blockSize, out.length - pos)), pos);
+            }
+        }
+        const missing = [];
+        for (let i = 0; i <= last.index; i++)
+            if (!present.has(i))
+                missing.push(i);
+        if (missing.length > 0)
+            degrade(`Hiányzó katalógusbejegyzés (extent: ${rescueRanges(missing)}), helyükön nullák állnak.`);
+        if (badPtr.length > 0)
+            degrade(`Érvénytelen blokkmutató: ${badPtr.join(', ')}; helyükön nullák állnak.`);
+        if (holes > 0)
+            degrade(`${holes} blokk nincs kitöltve a katalógusban, helyükön nullák állnak.`);
+        if (shared.length > 0)
+            degrade(`Más fájllal közös blokk (keresztkapcsolódás): ${rescueRanges(shared)}.`);
+        if (cut.length > 0)
+            degrade(`A képfájl csonkasága miatt hiányzó blokk: ${rescueRanges(cut)}.`);
+        if (deleted) {
+            if (out.length === 0 || rescueIsConstant(out))
+                return null;
+            for (const ent of exts)
+                for (const b of ent.blocks)
+                    if (b >= fmt.dirBlocks && b < fmt.totalBlocks)
+                        owner.set(b, 'deleted');
+            file.notes.push('Törölt fájl; az eredeti felhasználói szám (user) elveszett.');
+        }
+        file.bytes = out;
+        rescueCheckContent(file);
+        return file;
+    };
+    for (const [key, exts] of groups) {
+        const f = build(exts, false);
+        if (f)
+            report.files.push(f);
+        else
+            report.issues.push({ severity: 'error', message: `A(z) ${key} fájl extent sorszáma hibás, a fájl nem rakható össze.` });
+    }
+    let overwritten = 0;
+    for (const exts of deletedGroups.values()) {
+        const f = build(exts, true);
+        if (f)
+            report.files.push(f);
+        else
+            overwritten++;
+    }
+    if (overwritten > 0)
+        report.issues.push({ severity: 'info', message: `${overwritten} törölt fájl tartalma már nem állítható vissza.` });
+    // Gazdátlan blokkok
+    let run = [];
+    let n = 0;
+    for (let b = fmt.dirBlocks; b <= fmt.totalBlocks; b++) {
+        if (b < fmt.totalBlocks && !owner.has(b) && !truncated(b) && !rescueIsConstant(blockData(b))) {
+            run.push(b);
+            continue;
+        }
+        if (run.length > 0) {
+            const buf = new Uint8Array(run.length * fmt.blockSize);
+            run.forEach((x, i) => buf.set(blockData(x), i * fmt.blockSize));
+            for (const part of rescueCarve(buf, fmt.blockSize)) {
+                report.files.push({
+                    dir: LOST_DIR, user: 0, name: `LOST${String(++n).padStart(4, '0')}`, ext: part.ext, attr: 0, timeVal: 0, dateVal: 0,
+                    bytes: part.bytes, status: 'lost', notes: [...part.notes, 'Egyetlen katalógusbejegyzéshez sem tartozó blokkokból.']
+                });
+            }
+            run = [];
+        }
+    }
+    return report;
+}
+/** UPM formátum a képfájl méretéből; nem szabványos méretnél a 720 KB-os alapformátum */
+function detectUpmFormat(bytes) {
+    const length = bytes.length;
+    const formats = Object.values(DISK_FORMATS).filter(f => f.system === 'UPM').sort((a, b) => a.totalSize - b.totalSize);
+    const exact = formats.find(f => f.totalSize === length);
+    if (exact)
+        return exact;
+    // Csonka, vagy néhány ráadás pályával (legfeljebb 82 cilinder) készült kép: csak ha a katalógus értelmes
+    const quality = rescueUpmDirectoryQuality(bytes);
+    if (length > 737280 + 4 * 9 * 512 || quality.valid === 0 || quality.valid <= quality.bad) {
+        throw new Error(`Nem támogatott lemezméret: ${length} bájt, és a tartalma sem ismerhető fel UPM vagy VT-DOS lemezként.`);
+    }
+    return DISK_FORMATS['96tpi_ds'];
+}
+class DiskRescue {
+    /**
+     * A lemezkép vizsgálata és minden menthető adat összegyűjtése. A bemenetet nem módosítja.
+     * presentLength: csonka, utólag kiegészített képfájl ténylegesen meglévő hossza
+     */
+    static analyze(bytes, presentLength = bytes.length) {
+        const geo = detectFatGeometry(bytes);
+        const report = geo ? new FatRescuer(bytes, geo, presentLength).run() : rescueUpm(bytes, presentLength);
+        const damaged = report.files.filter(f => f.status === 'partial').length;
+        if (damaged > 0)
+            report.issues.push({ severity: 'error', message: `${damaged} fájl csak részlegesen menthető.` });
+        return report;
+    }
+    /** Van-e olyan hiba, ami miatt a lemezt módosítás előtt menteni kell */
+    static isDamaged(report) {
+        return report.issues.some(i => i.severity === 'error');
+    }
+    /** Egyedi, ZIP-be és Windowsra is alkalmas útvonal minden megmentett fájlhoz */
+    static archivePaths(report) {
+        const used = new Set();
+        const result = new Map();
+        const clean = (s) => s.replace(/[\x00-\x1F\x7F-\xFF<>:"\\|?*]/g, '_');
+        for (const f of report.files) {
+            const parts = [];
+            if (f.status === 'deleted')
+                parts.push('_TOROLT');
+            if (report.system === 'UPM' && f.user > 0)
+                parts.push(`USER${f.user}`);
+            if (f.dir)
+                parts.push(clean(f.dir));
+            const base = parts.length ? `${parts.join('/')}/` : '';
+            const name = clean(f.name).replace(/\//g, '_');
+            const ext = f.ext ? `.${clean(f.ext).replace(/\//g, '_')}` : '';
+            let path = `${base}${name}${ext}`;
+            for (let i = 2; used.has(path.toUpperCase()); i++)
+                path = `${base}${name}~${i}${ext}`;
+            used.add(path.toUpperCase());
+            result.set(f, path);
+        }
+        return result;
+    }
+    static statusLabel(status) {
+        const labels = {
+            ok: 'Ép', suspect: 'Ellenőrizendő', partial: 'Részleges', deleted: 'Törölt', lost: 'Gazdátlan'
+        };
+        return labels[status];
+    }
+    static textReport(report, diskName) {
+        const lines = [
+            `Lemezmentési jelentés: ${diskName}`,
+            `Rendszer: ${report.system === 'DOS' ? 'VT-DOS (FAT12)' : 'UPM (CP/M 2.2)'}`,
+            '',
+            'Megállapítások:'
+        ];
+        const sev = { info: 'megjegyzés', warning: 'figyelem', error: 'HIBA' };
+        if (report.issues.length === 0)
+            lines.push('  Nem találtam hibát.');
+        for (const i of report.issues)
+            lines.push(`  [${sev[i.severity]}] ${i.message}`);
+        lines.push('', 'Fájlok:');
+        for (const [f, path] of DiskRescue.archivePaths(report)) {
+            lines.push(`  ${DiskRescue.statusLabel(f.status).padEnd(14)} ${String(f.bytes.length).padStart(7)} B  ${path}`);
+            for (const n of f.notes)
+                lines.push(`                              - ${n}`);
+        }
+        return lines.join('\r\n') + '\r\n';
+    }
+}
+
       class UpmDisk {
     data = new Uint8Array(0);
     format = DISK_FORMATS['96tpi_ds'];
@@ -1523,27 +2525,9 @@ class SimpleZip {
      */
     load(bytes, name = 'LEMEZ.IMG') {
         this.diskName = name;
-        // Formátum meghatározása méret alapján
-        let detectedFormat = null;
-        for (const key in DISK_FORMATS) {
-            if (DISK_FORMATS[key].totalSize === bytes.length) {
-                detectedFormat = DISK_FORMATS[key];
-                break;
-            }
-        }
-        if (!detectedFormat) {
-            // Ha nem standard méret, de legalább akkora mint a rendszer + dir (22528 bájt)
-            // Feltételezzük a standard 720KB-ot ha 737280, egyébként hiba
-            if (bytes.length === 737280) {
-                detectedFormat = DISK_FORMATS['96tpi_ds'];
-            }
-            else {
-                throw new Error(`Nem támogatott lemezméret: ${bytes.length} bájt. Az UPM lemezek általában 737280 bájtosak (720 KB).`);
-            }
-        }
-        this.format = detectedFormat;
-        this.data = new Uint8Array(bytes.length);
-        this.data.set(bytes);
+        this.format = detectUpmFormat(bytes);
+        // Csonka képfájlnál a hiányzó rész nullákkal egészül ki
+        this.data = padImage(bytes, this.format.totalSize);
         this.isLoaded = true;
         this.refreshCatalog();
         return true;
@@ -1634,6 +2618,10 @@ class SimpleZip {
             if (ent.isDeleted || ent.user > 15 || !ent.name) {
                 continue;
             }
+            // Sérült katalógusbejegyzés (vezérlőkarakter a névben, lehetetlen rekordszám)
+            if (ent.rc > 128 || /[\x00-\x1F\x7F]/.test(ent.fullName)) {
+                continue;
+            }
             const key = `${ent.user}:${ent.fullName}`;
             if (!fileMap.has(key)) {
                 fileMap.set(key, []);
@@ -1668,7 +2656,7 @@ class SimpleZip {
             let casInfo = undefined;
             let exactBytes = logicalBytes;
             if (allBlocks.length > 0) {
-                const firstBlockData = this.readBlock(allBlocks[0]);
+                const firstBlockData = this.readBlockSafe(allBlocks[0]);
                 if (firstBlockData.length >= 16) {
                     const parsed = CasParser.parse(firstBlockData);
                     if (parsed) {
@@ -1728,6 +2716,13 @@ class SimpleZip {
         }
         return this.data.subarray(offset, offset + this.format.blockSize);
     }
+    /** Mint a readBlock, de érvénytelen (sérült) blokkmutatónál nullákat ad vissza */
+    readBlockSafe(blockIndex) {
+        if (blockIndex < this.format.dirBlocks || blockIndex >= this.format.totalBlocks) {
+            return new Uint8Array(this.format.blockSize);
+        }
+        return this.readBlock(blockIndex);
+    }
     /**
      * Egy adott blokk (2048 bájt) megírása a lemezen
      */
@@ -1760,7 +2755,7 @@ class SimpleZip {
             for (const blk of ent.blocks) {
                 if (entRecOffset >= entRecords)
                     break;
-                const blkData = this.readBlock(blk);
+                const blkData = this.readBlockSafe(blk);
                 const recsFromBlock = Math.min(16, entRecords - entRecOffset);
                 const bytesFromBlock = recsFromBlock * 128;
                 result.set(blkData.subarray(0, bytesFromBlock), outOffset);
@@ -1847,6 +2842,9 @@ class SimpleZip {
         }
         // A lefoglalt adatblokkokat is 0xE5-tel feltölthetjük a tiszta lemezképért
         for (const blk of file.blocks) {
+            // Sérült mutató nem törölheti a katalógust
+            if (blk < this.format.dirBlocks || blk >= this.format.totalBlocks)
+                continue;
             const dirOffset = this.format.trackOffset * this.format.sectorsPerTrack * this.format.bytesPerSector;
             const off = dirOffset + blk * this.format.blockSize;
             this.data.subarray(off, off + this.format.blockSize).fill(0xE5);
@@ -2206,6 +3204,66 @@ class SimpleZip {
             // 'original': megőrzi az eredeti lemezsorrendet
             fileDumps.sort((a, b) => a.diskOrder - b.diskOrder);
         }
+        this.rebuildFromDumps(fileDumps);
+    }
+    /**
+     * Hibátlan szerkezetű lemez felépítése a megmentett fájlokból.
+     * Visszatérési érték: a helyhiány miatt kimaradt gazdátlan töredékek száma.
+     */
+    loadRescued(bytes, report, name) {
+        this.load(bytes, name);
+        const buildDumps = (withLost) => {
+            const dumps = [];
+            for (const f of report.files) {
+                if (f.status === 'deleted' || (f.status === 'lost' && !withLost))
+                    continue;
+                const totalRecords = Math.ceil(f.bytes.length / 128);
+                const rawBytes = new Uint8Array(totalRecords * 128);
+                rawBytes.set(f.bytes);
+                let fileName = f.name;
+                for (let i = 1; dumps.some(d => d.user === f.user && d.name === fileName && d.ext === f.ext); i++) {
+                    const suffix = `~${i}`;
+                    fileName = f.name.substring(0, 8 - suffix.length) + suffix;
+                }
+                dumps.push({
+                    user: f.user,
+                    name: fileName,
+                    ext: f.ext,
+                    fullName: f.ext ? `${fileName}.${f.ext}` : fileName,
+                    readOnly: (f.attr & 0x01) !== 0,
+                    system: (f.attr & 0x04) !== 0,
+                    rawBytes,
+                    totalRecords,
+                    diskOrder: dumps.length
+                });
+            }
+            return dumps;
+        };
+        const lostCount = report.files.filter(f => f.status === 'lost').length;
+        try {
+            this.rebuildFromDumps(buildDumps(true));
+            return 0;
+        }
+        catch (err) {
+            if (lostCount === 0)
+                throw err;
+            this.rebuildFromDumps(buildDumps(false));
+            return lostCount;
+        }
+    }
+    /** A katalógus és az adatterület újraírása; hiba esetén az eredeti állapot marad */
+    rebuildFromDumps(fileDumps) {
+        const backup = new Uint8Array(this.data);
+        try {
+            this.writeDumps(fileDumps);
+        }
+        catch (err) {
+            this.data = backup;
+            this.refreshCatalog();
+            throw err;
+        }
+    }
+    writeDumps(fileDumps) {
         // 3. Katalógus és adatblokkok törlése 0xE5-tel (rendszer boot sávok 0..3 érintetlenek maradnak)
         const dirOffset = this.format.trackOffset * this.format.sectorsPerTrack * this.format.bytesPerSector;
         this.data.subarray(dirOffset, this.data.length).fill(0xE5);
@@ -2229,6 +3287,9 @@ class SimpleZip {
             let remainingRecords = totalRecs;
             for (let extIdx = 0; extIdx < neededExtents; extIdx++) {
                 const dirEntryIdx = nextFreeDirEntry++;
+                if (dirEntryIdx >= this.format.maxDirEntries) {
+                    throw new Error('A lemezkatalógus megtelt!');
+                }
                 const entryOffset = dirOffset + dirEntryIdx * 32;
                 const entryBytes = new Uint8Array(32);
                 entryBytes[0] = file.user & 0x0F;
@@ -2298,42 +3359,13 @@ class SimpleZip {
     dataStart = 3584 + 3584; // szektor 14 (offset 7168)
     totalClusters = 713;
     clusterSize = 1024; // 2 * 512
+    // A FAT másolatok összefésült, olvasáshoz használt képe
+    fatView = new Uint16Array(0);
     /**
      * Megvizsgálja, hogy a bájtok érvényes FAT12 / DOS lemezképet alkotnak-e
      */
     static isFatImage(bytes) {
-        if (bytes.length < 512)
-            return false;
-        const bps = bytes[11] | (bytes[12] << 8);
-        const spc = bytes[13];
-        const rsv = bytes[14] | (bytes[15] << 8);
-        const nf = bytes[16];
-        const media = bytes[21];
-        const spf = bytes[22] | (bytes[23] << 8);
-        if (bps !== 512)
-            return false;
-        if (spc !== 1 && spc !== 2 && spc !== 4)
-            return false;
-        if (rsv < 1 || rsv > 32)
-            return false;
-        if (nf !== 1 && nf !== 2)
-            return false;
-        if (media < 0xF0)
-            return false;
-        if (spf < 1 || spf > 64)
-            return false;
-        // Ellenőrizzük a FAT első 3 bájtját: media, 0xFF, 0xFF
-        const fatOff = rsv * bps;
-        if (bytes.length >= fatOff + 3) {
-            if (bytes[fatOff] === media && bytes[fatOff + 1] === 0xFF && bytes[fatOff + 2] === 0xFF) {
-                return true;
-            }
-        }
-        // Boot szignatúra 0x55, 0xAA ellenőrzése
-        if (bytes[510] === 0x55 && bytes[511] === 0xAA) {
-            return true;
-        }
-        return false;
+        return detectFatGeometry(bytes) !== null;
     }
     /**
      * Új VT-DOS / FAT12 lemez létrehozása és formázása
@@ -2356,7 +3388,14 @@ class SimpleZip {
         this.recomputeGeometry();
         this.data = new Uint8Array(this.totalSectors * 512);
         this.data.fill(0x00);
-        // Boot szektor generálása
+        this.writeBootSector();
+        // FAT1 és FAT2 inicializálása
+        this.resetFatTables();
+        this.isLoaded = true;
+    }
+    /** Boot szektor generálása az aktuális geometria alapján */
+    writeBootSector() {
+        this.data.subarray(0, 512).fill(0x00);
         this.data[0] = 0xEB;
         this.data[1] = 0x3C;
         this.data[2] = 0x90;
@@ -2379,14 +3418,35 @@ class SimpleZip {
         // Boot signature
         this.data[510] = 0x55;
         this.data[511] = 0xAA;
-        // FAT1 és FAT2 inicializálása
+    }
+    /** Minden FAT másolat ürítése */
+    resetFatTables() {
         for (let f = 0; f < this.numFATs; f++) {
             const off = this.fatStart + f * this.fatSize;
+            this.data.subarray(off, off + this.fatSize).fill(0x00);
             this.data[off] = this.mediaDescriptor;
             this.data[off + 1] = 0xFF;
             this.data[off + 2] = 0xFF;
         }
-        this.isLoaded = true;
+        this.refreshFatView();
+    }
+    getGeometry() {
+        return {
+            bytesPerSector: this.bytesPerSector,
+            sectorsPerCluster: this.sectorsPerCluster,
+            reservedSectors: this.reservedSectors,
+            numFATs: this.numFATs,
+            rootEntries: this.rootEntries,
+            totalSectors: this.totalSectors,
+            mediaDescriptor: this.mediaDescriptor,
+            sectorsPerFAT: this.sectorsPerFAT,
+            sectorsPerTrack: this.sectorsPerTrack,
+            heads: this.heads,
+            fromBpb: true
+        };
+    }
+    refreshFatView() {
+        this.fatView = mergeFatTables(this.data, this.getGeometry()).entries;
     }
     /**
      * Meglévő FAT12 lemez betöltése
@@ -2394,19 +3454,24 @@ class SimpleZip {
     load(bytes, name = 'VTDOS.IMG') {
         this.diskName = name;
         this.currentPath = '\\';
-        this.bytesPerSector = bytes[11] | (bytes[12] << 8) || 512;
-        this.sectorsPerCluster = bytes[13] || 2;
-        this.reservedSectors = bytes[14] | (bytes[15] << 8) || 1;
-        this.numFATs = bytes[16] || 2;
-        this.rootEntries = bytes[17] | (bytes[18] << 8) || 112;
-        this.totalSectors = bytes[19] | (bytes[20] << 8) || Math.floor(bytes.length / 512);
-        this.mediaDescriptor = bytes[21] || 0xF9;
-        this.sectorsPerFAT = bytes[22] | (bytes[23] << 8) || 3;
-        this.sectorsPerTrack = bytes[24] | (bytes[25] << 8) || 9;
-        this.heads = bytes[26] | (bytes[27] << 8) || 2;
+        const geo = detectFatGeometry(bytes);
+        if (!geo)
+            throw new Error('A lemezkép nem ismerhető fel VT-DOS / FAT12 lemezként.');
+        this.bytesPerSector = geo.bytesPerSector;
+        this.sectorsPerCluster = geo.sectorsPerCluster;
+        this.reservedSectors = geo.reservedSectors;
+        this.numFATs = geo.numFATs;
+        this.rootEntries = geo.rootEntries;
+        this.totalSectors = geo.totalSectors;
+        this.mediaDescriptor = geo.mediaDescriptor;
+        this.sectorsPerFAT = geo.sectorsPerFAT;
+        this.sectorsPerTrack = geo.sectorsPerTrack;
+        this.heads = geo.heads;
+        this.format = this.totalSectors <= 720 ? DISK_FORMATS['vtdos_360k'] : DISK_FORMATS['vtdos_720k'];
         this.recomputeGeometry();
-        this.data = new Uint8Array(bytes.length);
-        this.data.set(bytes);
+        // Csonka képfájlnál a hiányzó rész nullákkal egészül ki
+        this.data = padImage(bytes, this.totalSectors * this.bytesPerSector);
+        this.refreshFatView();
         this.isLoaded = true;
         return true;
     }
@@ -2418,7 +3483,7 @@ class SimpleZip {
         this.dataStart = this.rootDirStart + this.rootDirSize;
         this.clusterSize = this.sectorsPerCluster * this.bytesPerSector;
         const dataSectors = this.totalSectors - Math.floor(this.dataStart / this.bytesPerSector);
-        this.totalClusters = Math.floor(dataSectors / this.sectorsPerCluster);
+        this.totalClusters = Math.min(Math.floor(dataSectors / this.sectorsPerCluster), Math.floor(this.fatSize * 2 / 3) - 2);
     }
     getFormat() {
         return this.format;
@@ -2444,21 +3509,14 @@ class SimpleZip {
     }
     // --- FAT12 lánc kezelés ---
     getNextCluster(cluster) {
-        if (cluster < 2 || cluster >= this.totalClusters + 2)
+        if (cluster < 2 || cluster >= this.fatView.length)
             return 0xFFF;
-        const fatOffset = this.fatStart + Math.floor(cluster * 1.5);
-        let val;
-        if (cluster % 2 === 0) {
-            val = this.data[fatOffset] | ((this.data[fatOffset + 1] & 0x0F) << 8);
-        }
-        else {
-            val = (this.data[fatOffset] >> 4) | (this.data[fatOffset + 1] << 4);
-        }
-        return val;
+        return this.fatView[cluster];
     }
     setNextCluster(cluster, value) {
-        if (cluster < 2)
+        if (cluster < 2 || cluster >= this.fatView.length)
             return;
+        this.fatView[cluster] = value & 0xFFF;
         for (let f = 0; f < this.numFATs; f++) {
             const fatOffset = this.fatStart + f * this.fatSize + Math.floor(cluster * 1.5);
             if (cluster % 2 === 0) {
@@ -2475,7 +3533,7 @@ class SimpleZip {
         const chain = [];
         let current = startCluster;
         const visited = new Set();
-        while (current >= 2 && current < 0xFF8 && !visited.has(current)) {
+        while (current >= 2 && current < this.fatView.length && !visited.has(current)) {
             visited.add(current);
             chain.push(current);
             current = this.getNextCluster(current);
@@ -3102,14 +4160,94 @@ class SimpleZip {
         const tree = this.collectDirectoryTree('\\');
         // 2. Rendezés a sortMode szerint minden szinten
         this.sortDefragItems(tree, sortMode);
-        // 3. FAT táblák és adatterületek alaphelyzetbe állítása
-        for (let f = 0; f < this.numFATs; f++) {
-            const fatOff = this.fatStart + f * this.fatSize;
-            this.data.subarray(fatOff, fatOff + this.fatSize).fill(0x00);
-            this.data[fatOff] = this.mediaDescriptor;
-            this.data[fatOff + 1] = 0xFF;
-            this.data[fatOff + 2] = 0xFF;
+        this.rebuildFromTree(tree, volumeLabel);
+    }
+    /**
+     * Hibátlan szerkezetű lemez felépítése a megmentett fájlokból.
+     * Visszatérési érték: a helyhiány miatt kimaradt gazdátlan töredékek száma.
+     */
+    loadRescued(bytes, report, name) {
+        this.load(bytes, name);
+        if (!detectFatGeometry(bytes).fromBpb)
+            this.writeBootSector();
+        const buildTree = (withLost) => {
+            const root = [];
+            const dirs = new Map([['', root]]);
+            const add = (list, item) => {
+                const base = item.name;
+                for (let i = 1; list.some(o => o.name === item.name && o.ext === item.ext); i++) {
+                    const suffix = `~${i}`;
+                    item.name = base.substring(0, 8 - suffix.length) + suffix;
+                }
+                item.fullName = item.ext ? `${item.name}.${item.ext}` : item.name;
+                item.diskOrder = list.length;
+                list.push(item);
+            };
+            const makeItem = (src, content) => ({
+                name: src.name,
+                ext: src.ext,
+                fullName: '',
+                isDirectory: false,
+                isReadOnly: (src.attr & 0x01) !== 0,
+                isHidden: (src.attr & 0x02) !== 0,
+                isSystem: (src.attr & 0x04) !== 0,
+                isArchive: (src.attr & 0x20) !== 0,
+                timeVal: src.timeVal,
+                dateVal: src.dateVal,
+                bytes: content,
+                diskOrder: 0
+            });
+            const ensureDir = (path) => {
+                const known = dirs.get(path);
+                if (known)
+                    return known;
+                const cut = path.lastIndexOf('/');
+                const parent = ensureDir(cut < 0 ? '' : path.substring(0, cut));
+                const [dirName, dirExt = ''] = path.substring(cut + 1).split('.');
+                const info = report.directories.find(d => d.path === path);
+                const item = makeItem({ name: dirName, ext: dirExt, attr: info?.attr ?? 0x10, timeVal: info?.timeVal ?? 0, dateVal: info?.dateVal ?? 0 }, new Uint8Array(0));
+                item.isDirectory = true;
+                item.children = [];
+                add(parent, item);
+                dirs.set(path, item.children);
+                return item.children;
+            };
+            for (const d of report.directories)
+                ensureDir(d.path);
+            for (const f of report.files) {
+                if (f.status === 'deleted' || (f.status === 'lost' && !withLost))
+                    continue;
+                add(ensureDir(f.dir), makeItem(f, f.bytes));
+            }
+            return root;
+        };
+        const lostCount = report.files.filter(f => f.status === 'lost').length;
+        try {
+            this.rebuildFromTree(buildTree(true), report.volumeLabel);
+            return 0;
         }
+        catch (err) {
+            if (lostCount === 0)
+                throw err;
+            this.rebuildFromTree(buildTree(false), report.volumeLabel);
+            return lostCount;
+        }
+    }
+    /** A FAT, a gyökérkönyvtár és az adatterület újraírása; hiba esetén az eredeti állapot marad */
+    rebuildFromTree(tree, volumeLabel) {
+        const backup = new Uint8Array(this.data);
+        try {
+            this.writeTree(tree, volumeLabel);
+        }
+        catch (err) {
+            this.data = backup;
+            this.refreshFatView();
+            throw err;
+        }
+    }
+    writeTree(tree, volumeLabel) {
+        // 3. FAT táblák és adatterületek alaphelyzetbe állítása
+        this.resetFatTables();
         // Gyökérkönyvtár törlése 0x00-val
         this.data.subarray(this.rootDirStart, this.rootDirStart + this.rootDirSize).fill(0x00);
         // Adatterület törlése 0x00-val
@@ -3232,6 +4370,9 @@ class SimpleZip {
         this.currentPath = '\\';
     }
     collectDirectoryTree(dirPath) {
+        if (dirPath.split('\\').length > 32) {
+            throw new Error('A könyvtárszerkezet sérült (körbe hivatkozó könyvtárak).');
+        }
         const dir = this.getDirectoryBuffer(dirPath);
         const count = Math.floor(dir.bytes.length / 32);
         const items = [];
@@ -3359,6 +4500,9 @@ class UpmApp {
     sortMode = 'original';
     activeViewerFile = null;
     viewerTab = 'hex';
+    // A betöltött képfájl eredeti hossza (csonka lemezképnél kisebb a kiegészítettnél)
+    presentLength = undefined;
+    rescueReport = null;
     constructor() {
         this.disk = new UpmDisk();
         this.fatDisk = new FatDisk();
@@ -3399,6 +4543,7 @@ class UpmApp {
                     this.activeSystem = 'UPM';
                     this.disk.createNew(formatId, name);
                 }
+                this.presentLength = undefined;
                 this.selectedFiles.clear();
                 this.highlightedBlocks.clear();
                 this.sortMode = 'original';
@@ -3432,6 +4577,10 @@ class UpmApp {
         if (btnDefragDisk) {
             btnDefragDisk.addEventListener('click', () => this.handleDefrag());
         }
+        // Lemezmentés: ellenőrzés, ZIP mentés, javított lemezkép
+        document.getElementById('btn-rescue-disk')?.addEventListener('click', () => this.openRescue());
+        document.getElementById('btn-rescue-zip')?.addEventListener('click', () => this.downloadRescueZip());
+        document.getElementById('btn-rescue-rebuild')?.addEventListener('click', () => this.openRepairedDisk());
         // Lemeznév (.IMG / .DSK) átnevezése kattintásra
         const diskTitleEl = document.getElementById('disk-title');
         if (diskTitleEl) {
@@ -3651,7 +4800,11 @@ class UpmApp {
                 const searchInput = document.getElementById('search-filter');
                 if (searchInput)
                     searchInput.value = '';
+                this.presentLength = bytes.length;
                 this.render();
+                // Hibás lemeznél azonnal a mentési lehetőségeket mutatjuk
+                if (DiskRescue.isDamaged(DiskRescue.analyze(bytes)))
+                    this.openRescue();
             }
             catch (err) {
                 this.showNotification(`Hiba a lemezkép betöltésekor: ${err.message}`, 'error');
@@ -3742,7 +4895,108 @@ class UpmApp {
             this.showNotification(`Lemezfájl átnevezve: ${trimmed}`, 'success');
         }
     }
+    analyzeCurrentDisk() {
+        const image = this.activeSystem === 'DOS' ? this.fatDisk.saveImage() : this.disk.saveImage();
+        return DiskRescue.analyze(image, this.presentLength);
+    }
+    currentDiskName() {
+        return (this.activeSystem === 'DOS' ? this.fatDisk.getDiskName() : this.disk.getDiskName()) || 'LEMEZ.IMG';
+    }
+    openRescue() {
+        try {
+            this.rescueReport = this.analyzeCurrentDisk();
+            this.renderRescueReport(this.rescueReport);
+            this.showModal('modal-rescue');
+        }
+        catch (err) {
+            this.showNotification(`Hiba a lemez vizsgálatakor: ${err.message}`, 'error');
+        }
+    }
+    renderRescueReport(report) {
+        const body = document.getElementById('rescue-body');
+        if (!body)
+            return;
+        const count = (status) => report.files.filter(f => f.status === status).length;
+        const damaged = DiskRescue.isDamaged(report);
+        const headline = damaged
+            ? 'A lemez sérült. Módosítás előtt mentsd ki az adatokat!'
+            : 'A lemez szerkezete ép.';
+        const summary = [
+            `${count('ok')} ép`,
+            count('suspect') ? `${count('suspect')} ellenőrizendő` : '',
+            count('partial') ? `${count('partial')} részleges` : '',
+            count('lost') ? `${count('lost')} gazdátlan töredék` : '',
+            count('deleted') ? `${count('deleted')} törölt` : ''
+        ].filter(Boolean).join(', ');
+        const badgeClass = {
+            ok: 'badge-rw', suspect: 'badge-sys', partial: 'badge-ro', deleted: 'badge-raw', lost: 'badge-text'
+        };
+        const issueIcon = { info: 'ℹ️', warning: '⚠️', error: '❌' };
+        const order = ['partial', 'suspect', 'lost', 'deleted', 'ok'];
+        const paths = DiskRescue.archivePaths(report);
+        const rows = [...report.files]
+            .sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status))
+            .map(f => `
+        <tr>
+          <td><span class="badge ${badgeClass[f.status]}">${DiskRescue.statusLabel(f.status)}</span></td>
+          <td class="rescue-path">${this.escapeHtml(paths.get(f))}${f.notes.map(n => `<div class="rescue-note">${this.escapeHtml(n)}</div>`).join('')}</td>
+          <td class="rescue-size">${f.bytes.length.toLocaleString()} B</td>
+        </tr>`).join('');
+        body.innerHTML = `
+      <div class="rescue-headline ${damaged ? 'rescue-bad' : 'rescue-good'}">${headline}</div>
+      <p class="rescue-summary">${report.files.length} fájl: ${summary}</p>
+      ${report.issues.length ? `<ul class="rescue-issues">${report.issues.map(i => `<li>${issueIcon[i.severity]} ${this.escapeHtml(i.message)}</li>`).join('')}</ul>` : ''}
+      <table class="rescue-table"><tbody>${rows}</tbody></table>
+    `;
+        for (const id of ['btn-rescue-zip', 'btn-rescue-rebuild']) {
+            const btn = document.getElementById(id);
+            if (btn)
+                btn.disabled = report.files.length === 0;
+        }
+    }
+    downloadRescueZip() {
+        const report = this.rescueReport;
+        if (!report)
+            return;
+        const name = this.currentDiskName();
+        const zip = new SimpleZip();
+        for (const [file, path] of DiskRescue.archivePaths(report))
+            zip.addFile(path, file.bytes);
+        // UTF-8 BOM, hogy a Jegyzettömb is helyesen mutassa az ékezeteket
+        zip.addFile('_JELENTES.TXT', new TextEncoder().encode('\uFEFF' + DiskRescue.textReport(report, name)));
+        this.triggerDownload(`${name.replace(/\.[^/.]+$/, '')}_mentes.zip`, zip.generate());
+        this.showNotification(`${report.files.length} megmentett fájl letöltve a jelentéssel együtt.`, 'success');
+    }
+    /** A megmentett fájlokból új, hibátlan szerkezetű lemezképet épít és azt nyitja meg */
+    openRepairedDisk() {
+        const report = this.rescueReport;
+        if (!report)
+            return;
+        try {
+            const name = this.currentDiskName().replace(/(\.[^/.]+)?$/, ext => `_JAVITOTT${ext || '.IMG'}`);
+            const dropped = this.activeSystem === 'DOS'
+                ? this.fatDisk.loadRescued(this.fatDisk.saveImage(), report, name)
+                : this.disk.loadRescued(this.disk.saveImage(), report, name);
+            this.presentLength = undefined;
+            this.rescueReport = null;
+            this.selectedFiles.clear();
+            this.highlightedBlocks.clear();
+            this.hideModal('modal-rescue');
+            this.render();
+            this.showNotification(`Javított lemezkép megnyitva: ${name}. A „Lemez mentése” gombbal töltheted le.` +
+                (dropped > 0 ? ` ${dropped} gazdátlan töredék nem fért rá, ezek csak a ZIP mentésben vannak meg.` : ''), dropped > 0 ? 'warning' : 'success');
+        }
+        catch (err) {
+            this.showNotification(`A javított lemezkép nem készíthető el (${err.message}). Használd a ZIP mentést!`, 'error');
+        }
+    }
     handleDefrag() {
+        // Sérült lemezen a defragmentálás véglegesen eldobná a még menthető adatokat
+        if (DiskRescue.isDamaged(this.analyzeCurrentDisk())) {
+            this.openRescue();
+            this.showNotification('Sérült lemez nem defragmentálható: előbb mentsd ki az adatokat, vagy nyisd meg a javított lemezképet.', 'error');
+            return;
+        }
         const sortLabels = {
             'original': 'Eredeti lemezsorrend',
             'name-asc': 'Név szerint növekvő (A → Z)',

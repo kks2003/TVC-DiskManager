@@ -20,8 +20,21 @@ A szoftver nem igényel semmilyen telepítést vagy szerveroldali hátteret: a f
   - **48 TPI Kétoldalas (360 KB)**: 40 pálya, 2 oldal
   - **96 TPI Egyoldalas (360 KB)**: 80 pálya, 1 oldal
   - **48 TPI Egyoldalas (180 KB)**: 40 pálya, 1 oldal
+- **VT-DOS 1.2 lemezek felismerése**: A szabványtól eltérő FAT-azonosítójú, `55 AA` boot szignatúra nélküli lemezek is megnyithatók.
 - **Új lemez formázása**: Tetszőleges geometriájú, tiszta UPM vagy VT-DOS lemez létrehozása egyetlen kattintással.
 - **Képfájl mentése**: A módosított lemezkép azonnal letölthető `.IMG` vagy `.DSK` formátumban, ami közvetlenül használható emulátorokban (pl. WinTVC, ep128emu) vagy valós hardveren (HxC, Gotek, fizikai floppy).
+
+---
+
+### 🩺 Hibás lemezek kezelése és adatmentés
+Az **Ellenőrzés és adatmentés** gomb átvizsgálja a lemezt; sérült lemezkép betöltésekor a jelentés magától megnyílik. A vizsgálat nem módosítja a képfájlt.
+- **VT-DOS**: sérült boot szektor, eltérő vagy hibás FAT másolatok, megszakadt, körbe futó vagy összekapcsolódott klaszterláncok, gazdátlan könyvtárak és láncok, törölt fájlok.
+- **UPM**: hibás katalógusbejegyzések és blokkmutatók, hiányzó extentek, közös blokkok, gazdátlan blokkok, törölt fájlok.
+- **Csonka képfájlok** megnyitása: a hiányzó rész nullákkal egészül ki, az érintett fájlokat a jelentés felsorolja.
+- **Mentés ZIP-be**: minden megmentett fájl, fájlonkénti minősítéssel (`_JELENTES.TXT`).
+- **Javított lemezkép**: új, hibátlan szerkezetű lemez a megmentett fájlokból.
+
+A `.DSK` / `.IMG` képfájl nem tárolja, hogy beolvasáskor mely szektorok voltak hibásak, ezért a fájlok belsejében lévő olvasási hiba csak közvetett jelekből (pl. formázási mintával kitöltött szektor) sejthető.
 
 ---
 
