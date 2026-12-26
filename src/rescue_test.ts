@@ -4,6 +4,7 @@ import * as assert from 'assert';
 import { UpmDisk } from './upm_disk.js';
 import { FatDisk } from './fat_disk.js';
 import { DiskRescue } from './disk_rescue.js';
+import { CasParser } from './cas_parser.js';
 
 const eq = assert.strictEqual;
 
@@ -212,6 +213,50 @@ const tests: Record<string, () => void> = {
     assert.ok(same(d.readFile('A.BIN', 0).subarray(0, A.length), A));
     assert.throws(() => d.load(pattern(9, 30000), 'X.IMG'));
     assert.ok(same(d.readFile('A.BIN', 0).subarray(0, A.length), A), 'sikertelen betöltés után is ép');
+  },
+  'CasRepair: ép fejléc érintetlen, hibás fejléc a teljes méret szerint javul': () => {
+    // 4369 bájtos program, a lemezen 4608 bájtra kerekítve (mint a BFORMAT.CAS)
+    const cas = new Uint8Array(4608);
+    cas.set(CasParser.createCasHeader(16 + 4369));
+    cas.set([0x00, 0x01, 4369 & 0xFF, 4369 >> 8, 0xFF], 128);
+    cas.set(pattern(5, 4369), 144);
+    // Ugyanez programfejléc nélküli adattal: a tartalma nem íródhat felül
+    const data = cas.slice();
+    data.set(pattern(6, 16).map(x => x | 1), 128);
+
+    for (const Disk of [FatDisk, UpmDisk]) {
+      const d = new Disk();
+      Disk === FatDisk ? d.createNew('vtdos_720k') : d.createNew('96tpi_ds');
+      const list = () => Disk === FatDisk ? d.listCurrentDirectory() : d.getFiles();
+      const full = n => Disk === FatDisk ? d.readFile(n) : d.readFile(n, 0, false);
+      d.writeFile('P.CAS', cas); d.writeFile('D.CAS', data);
+      assert.ok(list().every(f => !f.casNeedsRepair));
+      eq(d.repairFileCasHeader('P.CAS').repaired, false);
+      eq(d.repairFileCasHeader('D.CAS').repaired, false);
+      assert.throws(() => Disk === FatDisk ? d.setFileAutoRun('D.CAS', true) : d.setFileAutoRun('D.CAS', 0, true));
+      assert.ok(same(full('P.CAS'), cas) && same(full('D.CAS'), data));
+
+      const broken = cas.slice(); broken[2] = 8; broken[4] = 0;
+      d.writeFile('X.CAS', broken);
+      assert.ok(list().find(f => f.fullName === 'X.CAS').casNeedsRepair);
+      d.repairFileCasHeader('X.CAS');
+      assert.ok(same(full('X.CAS').subarray(6), cas.subarray(6)), 'a programhossz alapján pontos');
+      eq(CasParser.parse(full('X.CAS')).exactLength, 144 + 4369);
+
+      // A régi CasRepair által elrontott fejléc: mindkét méret rossz
+      broken[130] = 880 & 0xFF; broken[131] = 880 >> 8;
+      d.writeFile('Y.CAS', broken);
+      d.repairFileCasHeader('Y.CAS');
+      eq(CasParser.parse(full('Y.CAS')).exactLength, 4608);
+      assert.ok(same(full('Y.CAS').subarray(144), cas.subarray(144)));
+      eq(d.repairFileCasHeader('Y.CAS').repaired, false);
+
+      const none = pattern(7, 3000);
+      d.writeFile('N.CAS', none);
+      const before = full('N.CAS').slice();
+      if (before[0] !== 0x11) assert.throws(() => d.repairFileCasHeader('N.CAS'));
+      assert.ok(same(full('N.CAS'), before));
+    }
   },
   'Véletlen sérülések: nincs kivétel, a javított lemez hibátlan': () => {
     let seed = 12345;

@@ -102,27 +102,55 @@ export class CasParser {
       }
     }
 
-    // Ha van 128-bájtos CAS fejléc, de a programfejléc még nem volt kitöltve:
-    if (info && info.fileType === 0x11 && fileBytes.length >= 144) {
-      fileBytes[128] = 0x00;
-      fileBytes[129] = 0x01; // Program
-      const pLen = Math.max(0, fileBytes.length - 144);
-      fileBytes[130] = pLen & 0xFF;
-      fileBytes[131] = (pLen >> 8) & 0xFF;
-      fileBytes[132] = autoVal;
-      info.hasProgramHeader = true;
-      info.autoStart = enable;
-      return true;
-    }
-
+    // Programfejléc nélkül a 128. bájttól már a fájl tartalma áll, azt nem szabad felülírni
     return false;
+  }
+
+  /** Van-e 128 bájtos CAS fejléc (akár hibás típusbájttal vagy méretekkel) a fájl elején */
+  private static hasCasHeader(data: Uint8Array, fileLen: number): boolean {
+    if (data.length < 128 || fileLen < 128) return false;
+    if (data[0] !== 0x11 && data[0] !== 0x01 && data[0] !== 0x00) return false;
+    // A fejléc 6–126. bájtja kitöltetlen; ha nem az, akkor ez már programkód vagy adat
+    for (let i = 6; i < 127; i++) {
+      if (data[i] !== 0) return false;
+    }
+    return true;
+  }
+
+  /** Van-e 16 bájtos programfejléc a CAS fejléc után (pufferelt, 0x01 típusú fájlban nincs) */
+  private static hasTapeProgramHeader(data: Uint8Array, fileLen: number): boolean {
+    return data.length >= 144 && fileLen >= 144 && data[0] !== 0x01 &&
+      data[128] === 0x00 && (data[129] === 0x01 || data[129] === 0x00);
+  }
+
+  /**
+   * A fájl pontos hossza (fejlécekkel együtt). A lemezen a fájlméret gyakran 128-ra kerekített,
+   * ilyenkor a fejlécben tárolt rövidebb hossz a helyes, ha az utolsó rekordba esik.
+   */
+  private static resolveExactLength(data: Uint8Array, fileLen: number): number {
+    const fits = (len: number) =>
+      len === fileLen || (fileLen % 128 === 0 && len < fileLen && fileLen - len < 128);
+
+    const blocks = data[2] | (data[3] << 8);
+    const last = data[4] | (data[5] << 8);
+    if (blocks > 0 && last <= 128) {
+      const byHeader = 128 + (blocks - 1) * 128 + last;
+      if (fits(byHeader)) return byHeader;
+    }
+    if (CasParser.hasTapeProgramHeader(data, fileLen)) {
+      const byProgram = 144 + (data[130] | (data[131] << 8));
+      if (fits(byProgram)) return byProgram;
+    }
+    return fileLen;
   }
 
   /**
    * Ellenőrzi, hogy a CAS fejléc és a 16-bájtos programfejléc értékei összhangban vannak-e a fájlmérettel.
+   * overrideLength: a teljes fájl mérete, ha a data csak a fájl elejét tartalmazza.
    */
   public static validateCasHeader(data: Uint8Array, overrideLength?: number): {
     isValid: boolean;
+    canRepair: boolean;
     hasProgramHeader: boolean;
     issues: string[];
     curBlocks: number;
@@ -134,31 +162,43 @@ export class CasParser {
   } {
     const issues: string[] = [];
     const fileLen = overrideLength !== undefined ? overrideLength : data.length;
-
     const curBlocks = data.length >= 4 ? (data[2] | (data[3] << 8)) : 0;
     const curLastBlockLen = data.length >= 6 ? (data[4] | (data[5] << 8)) : 0;
 
-    const expectedBlocks = Math.floor(fileLen / 128);
-    const expectedLastBlockLen = fileLen % 128;
+    if (!CasParser.hasCasHeader(data, fileLen)) {
+      // 128 bájtos fejléc nélküli fájl: közvetlen programfejléccel rendben van, egyébként nem javítható
+      const direct = CasParser.parse(data)?.headerOffset === 0;
+      if (!direct) issues.push('A fájl elején nincs felismerhető CAS fejléc, ezért nem javítható.');
+      return {
+        isValid: direct, canRepair: false, hasProgramHeader: direct, issues,
+        curBlocks, curLastBlockLen, expectedBlocks: curBlocks, expectedLastBlockLen: curLastBlockLen,
+        curProgLen: 0, expectedProgLen: 0
+      };
+    }
 
-    if (curBlocks !== expectedBlocks || curLastBlockLen !== expectedLastBlockLen) {
+    const exactLen = CasParser.resolveExactLength(data, fileLen);
+    const expectedBlocks = Math.floor(exactLen / 128);
+    const expectedLastBlockLen = exactLen % 128;
+
+    if (data[0] !== 0x11 && data[0] !== 0x01) {
+      issues.push('Érvénytelen CAS fájltípus bájt.');
+    }
+    // Teli utolsó rekordnál "n blokk + 128 B" és "n+1 blokk + 0 B" ugyanazt jelenti
+    const sizesOk = curBlocks > 0 && curLastBlockLen <= 128 && curBlocks * 128 + curLastBlockLen === exactLen;
+    if (!sizesOk) {
       issues.push(`CAS blokkméret eltérés: a fejlécben ${curBlocks} blokk és ${curLastBlockLen} B utolsó blokk van, a fájlméret (${fileLen} B) alapján ${expectedBlocks} blokk és ${expectedLastBlockLen} B szükséges (TVC Error 231-et okozhat).`);
     }
 
-    let hasProgramHeader = false;
-    let curProgLen = 0;
-    let expectedProgLen = Math.max(0, fileLen - 144);
-
-    if (data.length >= 144 && data[128] === 0x00 && (data[129] === 0x01 || data[129] === 0x00)) {
-      hasProgramHeader = true;
-      curProgLen = data[130] | (data[131] << 8);
-      if (curProgLen !== expectedProgLen) {
-        issues.push(`Programfejléc méret eltérés: a fejlécben ${curProgLen} B van tárolva, de a fizikai adat ${expectedProgLen} B.`);
-      }
+    const hasProgramHeader = CasParser.hasTapeProgramHeader(data, fileLen);
+    const curProgLen = hasProgramHeader ? data[130] | (data[131] << 8) : 0;
+    const expectedProgLen = Math.max(0, exactLen - 144);
+    if (hasProgramHeader && curProgLen !== expectedProgLen) {
+      issues.push(`Programfejléc méret eltérés: a fejlécben ${curProgLen} B van tárolva, de a fizikai adat ${expectedProgLen} B.`);
     }
 
     return {
       isValid: issues.length === 0,
+      canRepair: issues.length > 0,
       hasProgramHeader,
       issues,
       curBlocks,
@@ -173,14 +213,14 @@ export class CasParser {
   /**
    * Kijavítja a CAS fejlécet és a programfejlécet a CasRepair1.0 logikája szerint.
    * Megszünteti a TVC emulátorokban jelentkező Error 231 (Érvénytelen .CAS fejléc) hibát.
+   * fileLen: a teljes fájl mérete, ha a data csak a fájl elejét (első klaszterét / blokkját) tartalmazza.
    */
-  public static repairCasHeader(data: Uint8Array): { repaired: boolean; changes: string[] } {
-    if (data.length < 128) {
-      return { repaired: false, changes: ['A fájl túl rövid (< 128 bájt).'] };
-    }
+  public static repairCasHeader(data: Uint8Array, fileLen: number = data.length): { repaired: boolean; changes: string[] } {
+    const check = CasParser.validateCasHeader(data, fileLen);
+    if (check.isValid) return { repaired: false, changes: [] };
+    if (!check.canRepair) throw new Error(check.issues[0]);
 
     const changes: string[] = [];
-    const fileLen = data.length;
 
     // 1. Típusbyte ellenőrzése
     if (data[0] !== 0x11 && data[0] !== 0x01) {
@@ -189,41 +229,23 @@ export class CasParser {
     }
 
     // 2. Blokkok száma és utolsó blokk hossza a CasRepair1.0 képlete szerint
-    const newBlocks = Math.floor(fileLen / 128);
-    const newLastBlockLen = fileLen % 128;
-
-    const curBlocks = data[2] | (data[3] << 8);
-    const curLastBlockLen = data[4] | (data[5] << 8);
-
-    if (curBlocks !== newBlocks || curLastBlockLen !== newLastBlockLen) {
-      data[2] = newBlocks & 0xFF;
-      data[3] = (newBlocks >> 8) & 0xFF;
-      data[4] = newLastBlockLen & 0xFF;
+    if (check.curBlocks * 128 + check.curLastBlockLen !== check.expectedBlocks * 128 + check.expectedLastBlockLen ||
+        check.curLastBlockLen > 128 || check.curBlocks === 0) {
+      data[2] = check.expectedBlocks & 0xFF;
+      data[3] = (check.expectedBlocks >> 8) & 0xFF;
+      data[4] = check.expectedLastBlockLen;
       data[5] = 0x00;
-      changes.push(`CAS blokkadatok javítva: ${curBlocks} blk + ${curLastBlockLen} B → ${newBlocks} blk + ${newLastBlockLen} B.`);
+      changes.push(`CAS blokkadatok javítva: ${check.curBlocks} blk + ${check.curLastBlockLen} B → ${check.expectedBlocks} blk + ${check.expectedLastBlockLen} B.`);
     }
 
     // 3. 16-bájtos TVC programfejléc javítása
-    if (data.length >= 144) {
-      if (data[128] !== 0x00 || (data[129] !== 0x01 && data[129] !== 0x00)) {
-        data[128] = 0x00;
-        data[129] = 0x01; // Program típus
-        changes.push('16-bájtos TVC programfejléc inicializálva a 128. bájttól.');
-      }
-
-      const newProgLen = Math.max(0, fileLen - 144);
-      const curProgLen = data[130] | (data[131] << 8);
-      if (curProgLen !== newProgLen) {
-        data[130] = newProgLen & 0xFF;
-        data[131] = (newProgLen >> 8) & 0xFF;
-        changes.push(`Programméret javítva a 16-bájtos fejlécben: ${curProgLen} B → ${newProgLen} B.`);
-      }
+    if (check.hasProgramHeader && check.curProgLen !== check.expectedProgLen) {
+      data[130] = check.expectedProgLen & 0xFF;
+      data[131] = (check.expectedProgLen >> 8) & 0xFF;
+      changes.push(`Programméret javítva a 16-bájtos fejlécben: ${check.curProgLen} B → ${check.expectedProgLen} B.`);
     }
 
-    return {
-      repaired: changes.length > 0,
-      changes
-    };
+    return { repaired: changes.length > 0, changes };
   }
 
   /**

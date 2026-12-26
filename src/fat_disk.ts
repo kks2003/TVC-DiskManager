@@ -369,6 +369,7 @@ export class FatDisk {
       let isCas = ext.toUpperCase() === 'CAS';
 
       let casInfo = undefined;
+      let casNeedsRepair = false;
       if (!isDirectory && chain.length > 0) {
         const firstClusterOff = this.getClusterOffset(chain[0]);
         const headerLen = Math.min(this.clusterSize, size > 0 ? size : this.clusterSize);
@@ -380,6 +381,7 @@ export class FatDisk {
             isCas = true;
           }
         }
+        casNeedsRepair = isCas && CasParser.validateCasHeader(headerBytes, size).canRepair;
       }
 
       files.push({
@@ -398,7 +400,8 @@ export class FatDisk {
         dateTime,
         clusterChain: chain,
         isCas,
-        casInfo
+        casInfo,
+        casNeedsRepair
       });
     }
 
@@ -710,7 +713,7 @@ export class FatDisk {
     const clusOff = this.getClusterOffset(clus);
     const clusterData = this.data.subarray(clusOff, clusOff + this.clusterSize);
 
-    return CasParser.repairCasHeader(clusterData);
+    return CasParser.repairCasHeader(clusterData, file.size);
   }
 
   public getVolumeLabel(): string {

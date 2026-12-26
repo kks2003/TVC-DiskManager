@@ -916,19 +916,14 @@ export class UpmApp {
       const sizeStr = f.isDirectory ? '-' : `${f.size.toLocaleString()} B`;
       const allocStr = f.isDirectory ? '-' : `${(f.clusterChain.length * (this.fatDisk.getClusterSize() / 1024)).toFixed(0)} KB (${f.clusterChain.length} kl.)`;
 
-      const hasAutoRunSupport = !f.isDirectory && (f.isCas || (f.casInfo && f.casInfo.fileType === 0x11));
+      const hasAutoRunSupport = !f.isDirectory && f.casInfo?.hasProgramHeader;
       const autoRunBtn = hasAutoRunSupport ? `
         <button class="btn-action btn-autorun" title="${f.casInfo?.autoStart ? 'AutoRun KIKAPCSOLÁSA (0x00)' : 'AutoRun BEKAPCSOLÁSA (0xFF)'}" style="${f.casInfo?.autoStart ? 'color:#ffcc00;font-weight:bold;' : 'color:var(--text-muted);'}">
           ⚡
         </button>
       ` : '';
 
-      const isBrokenCas = f.isCas && f.casInfo && (
-        f.casInfo.numBlocks !== Math.floor(f.size / 128) ||
-        f.casInfo.lastBlockLen !== (f.size % 128) ||
-        (f.casInfo.hasProgramHeader && f.casInfo.programLength !== Math.max(0, f.size - 144))
-      );
-      const repairBtn = isBrokenCas ? `
+      const repairBtn = f.casNeedsRepair ? `
         <button class="btn-action btn-repair-cas" title="Hibás CAS fejléc adatok! Kattints a javításhoz (CasRepair / Error 231 fix)" style="color:#ffaa00;font-weight:bold;">
           🛠️
         </button>
@@ -1079,19 +1074,14 @@ export class UpmApp {
 
       const allocatedFormatted = `${(f.allocatedBytes / 1024).toFixed(0)} KB (${f.blocks.length} blokk)`;
 
-      const hasAutoRunSupport = f.isCas || (f.casInfo && f.casInfo.fileType === 0x11);
+      const hasAutoRunSupport = f.casInfo?.hasProgramHeader;
       const autoRunBtn = hasAutoRunSupport ? `
         <button class="btn-action btn-autorun" title="${f.casInfo?.autoStart ? 'AutoRun KIKAPCSOLÁSA (0x00)' : 'AutoRun BEKAPCSOLÁSA (0xFF)'}" style="${f.casInfo?.autoStart ? 'color:#ffcc00;font-weight:bold;' : 'color:var(--text-muted);'}">
           ⚡
         </button>
       ` : '';
 
-      const isBrokenCas = f.isCas && f.casInfo && (
-        f.casInfo.numBlocks !== Math.floor(f.logicalBytes / 128) ||
-        f.casInfo.lastBlockLen !== (f.logicalBytes % 128) ||
-        (f.casInfo.hasProgramHeader && f.casInfo.programLength !== Math.max(0, f.logicalBytes - 144))
-      );
-      const repairBtn = isBrokenCas ? `
+      const repairBtn = f.casNeedsRepair ? `
         <button class="btn-action btn-repair-cas" title="Hibás CAS fejléc adatok! Kattints a javításhoz (CasRepair / Error 231 fix)" style="color:#ffaa00;font-weight:bold;">
           🛠️
         </button>
@@ -1351,7 +1341,10 @@ export class UpmApp {
       return `<div class="info-card" style="padding:16px;text-align:center;color:var(--text-muted);">Nem található TVC CAS / program fejléc a fájlban.</div>`;
     }
 
-    const validation = CasParser.validateCasHeader(bytes);
+    // UPM-en a kiolvasott fájl már a fejléc szerint vágott, ezért a lemezen lévő teljes tartalmat vizsgáljuk
+    const validation = CasParser.validateCasHeader(
+      this.activeSystem === 'DOS' ? bytes : this.disk.readFile(file.fullName, file.user ?? 0, false)
+    );
     const tvcCrc16 = CasParser.calculateTvcCrc16(bytes, 0x2927);
 
     const autoStatusHtml = `
@@ -1406,12 +1399,7 @@ export class UpmApp {
           ` : `
             <div class="info-item">
               <span class="info-label">Automatikus indítás (AutoRun):</span>
-              <div style="display:flex;align-items:center;gap:12px;margin-top:4px;">
-                <span class="info-val" style="color:var(--text-muted);">Nincs programfejléc</span>
-                <button class="btn btn-secondary" id="btn-viewer-toggle-autorun" style="width:auto;padding:3px 10px;font-size:11.5px;font-weight:600;">
-                  ⚡ AutoRun bekapcsolása (fejléc létrehozása)
-                </button>
-              </div>
+              <span class="info-val" style="color:var(--text-muted);">Nem állítható (nincs programfejléc)</span>
             </div>
           `}
         </div>
@@ -1429,7 +1417,7 @@ export class UpmApp {
                 </ul>
               ` : ''}
             </div>
-            ${!validation.isValid ? `
+            ${validation.canRepair ? `
               <button class="btn btn-primary" id="btn-viewer-repair-cas" style="width:auto;padding:6px 14px;font-size:12px;font-weight:700;">
                 🛠️ Fejléc javítása (CasRepair)
               </button>

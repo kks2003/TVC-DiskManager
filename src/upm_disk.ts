@@ -189,6 +189,7 @@ export class UpmDisk {
 
       // Olvassuk ki az első rekordokat a CAS metaadatokhoz, ha releváns
       let casInfo: CasInfo | undefined = undefined;
+      let casNeedsRepair = false;
       let exactBytes = logicalBytes;
 
       if (allBlocks.length > 0) {
@@ -205,6 +206,7 @@ export class UpmDisk {
               exactBytes = parsed.exactLength;
             }
           }
+          casNeedsRepair = isCas && CasParser.validateCasHeader(firstBlockData, logicalBytes).canRepair;
         }
       }
 
@@ -233,7 +235,8 @@ export class UpmDisk {
         isReadOnly: first.isReadOnly,
         isSystem: first.isSystem,
         isCas,
-        casInfo
+        casInfo,
+        casNeedsRepair
       });
     }
 
@@ -487,11 +490,12 @@ export class UpmDisk {
     if (file.blocks.length === 0) throw new Error("A fájl nem rendelkezik blokkokkal.");
 
     const blk = file.blocks[0];
+    if (blk < this.format.dirBlocks || blk >= this.format.totalBlocks) throw new Error('A fájl első blokkmutatója sérült.');
     const dirOffset = this.format.trackOffset * this.format.sectorsPerTrack * this.format.bytesPerSector;
     const blkOffset = dirOffset + blk * this.format.blockSize;
     const blockData = this.data.subarray(blkOffset, blkOffset + this.format.blockSize);
 
-    const result = CasParser.repairCasHeader(blockData);
+    const result = CasParser.repairCasHeader(blockData, file.logicalBytes);
     if (result.repaired) {
       this.refreshCatalog();
     }

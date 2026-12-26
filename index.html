@@ -1381,45 +1381,87 @@ class SimpleZip {
                 return true;
             }
         }
-        // Ha van 128-bájtos CAS fejléc, de a programfejléc még nem volt kitöltve:
-        if (info && info.fileType === 0x11 && fileBytes.length >= 144) {
-            fileBytes[128] = 0x00;
-            fileBytes[129] = 0x01; // Program
-            const pLen = Math.max(0, fileBytes.length - 144);
-            fileBytes[130] = pLen & 0xFF;
-            fileBytes[131] = (pLen >> 8) & 0xFF;
-            fileBytes[132] = autoVal;
-            info.hasProgramHeader = true;
-            info.autoStart = enable;
-            return true;
-        }
+        // Programfejléc nélkül a 128. bájttól már a fájl tartalma áll, azt nem szabad felülírni
         return false;
+    }
+    /** Van-e 128 bájtos CAS fejléc (akár hibás típusbájttal vagy méretekkel) a fájl elején */
+    static hasCasHeader(data, fileLen) {
+        if (data.length < 128 || fileLen < 128)
+            return false;
+        if (data[0] !== 0x11 && data[0] !== 0x01 && data[0] !== 0x00)
+            return false;
+        // A fejléc 6–126. bájtja kitöltetlen; ha nem az, akkor ez már programkód vagy adat
+        for (let i = 6; i < 127; i++) {
+            if (data[i] !== 0)
+                return false;
+        }
+        return true;
+    }
+    /** Van-e 16 bájtos programfejléc a CAS fejléc után (pufferelt, 0x01 típusú fájlban nincs) */
+    static hasTapeProgramHeader(data, fileLen) {
+        return data.length >= 144 && fileLen >= 144 && data[0] !== 0x01 &&
+            data[128] === 0x00 && (data[129] === 0x01 || data[129] === 0x00);
+    }
+    /**
+     * A fájl pontos hossza (fejlécekkel együtt). A lemezen a fájlméret gyakran 128-ra kerekített,
+     * ilyenkor a fejlécben tárolt rövidebb hossz a helyes, ha az utolsó rekordba esik.
+     */
+    static resolveExactLength(data, fileLen) {
+        const fits = (len) => len === fileLen || (fileLen % 128 === 0 && len < fileLen && fileLen - len < 128);
+        const blocks = data[2] | (data[3] << 8);
+        const last = data[4] | (data[5] << 8);
+        if (blocks > 0 && last <= 128) {
+            const byHeader = 128 + (blocks - 1) * 128 + last;
+            if (fits(byHeader))
+                return byHeader;
+        }
+        if (CasParser.hasTapeProgramHeader(data, fileLen)) {
+            const byProgram = 144 + (data[130] | (data[131] << 8));
+            if (fits(byProgram))
+                return byProgram;
+        }
+        return fileLen;
     }
     /**
      * Ellenőrzi, hogy a CAS fejléc és a 16-bájtos programfejléc értékei összhangban vannak-e a fájlmérettel.
+     * overrideLength: a teljes fájl mérete, ha a data csak a fájl elejét tartalmazza.
      */
     static validateCasHeader(data, overrideLength) {
         const issues = [];
         const fileLen = overrideLength !== undefined ? overrideLength : data.length;
         const curBlocks = data.length >= 4 ? (data[2] | (data[3] << 8)) : 0;
         const curLastBlockLen = data.length >= 6 ? (data[4] | (data[5] << 8)) : 0;
-        const expectedBlocks = Math.floor(fileLen / 128);
-        const expectedLastBlockLen = fileLen % 128;
-        if (curBlocks !== expectedBlocks || curLastBlockLen !== expectedLastBlockLen) {
+        if (!CasParser.hasCasHeader(data, fileLen)) {
+            // 128 bájtos fejléc nélküli fájl: közvetlen programfejléccel rendben van, egyébként nem javítható
+            const direct = CasParser.parse(data)?.headerOffset === 0;
+            if (!direct)
+                issues.push('A fájl elején nincs felismerhető CAS fejléc, ezért nem javítható.');
+            return {
+                isValid: direct, canRepair: false, hasProgramHeader: direct, issues,
+                curBlocks, curLastBlockLen, expectedBlocks: curBlocks, expectedLastBlockLen: curLastBlockLen,
+                curProgLen: 0, expectedProgLen: 0
+            };
+        }
+        const exactLen = CasParser.resolveExactLength(data, fileLen);
+        const expectedBlocks = Math.floor(exactLen / 128);
+        const expectedLastBlockLen = exactLen % 128;
+        if (data[0] !== 0x11 && data[0] !== 0x01) {
+            issues.push('Érvénytelen CAS fájltípus bájt.');
+        }
+        // Teli utolsó rekordnál "n blokk + 128 B" és "n+1 blokk + 0 B" ugyanazt jelenti
+        const sizesOk = curBlocks > 0 && curLastBlockLen <= 128 && curBlocks * 128 + curLastBlockLen === exactLen;
+        if (!sizesOk) {
             issues.push(`CAS blokkméret eltérés: a fejlécben ${curBlocks} blokk és ${curLastBlockLen} B utolsó blokk van, a fájlméret (${fileLen} B) alapján ${expectedBlocks} blokk és ${expectedLastBlockLen} B szükséges (TVC Error 231-et okozhat).`);
         }
-        let hasProgramHeader = false;
-        let curProgLen = 0;
-        let expectedProgLen = Math.max(0, fileLen - 144);
-        if (data.length >= 144 && data[128] === 0x00 && (data[129] === 0x01 || data[129] === 0x00)) {
-            hasProgramHeader = true;
-            curProgLen = data[130] | (data[131] << 8);
-            if (curProgLen !== expectedProgLen) {
-                issues.push(`Programfejléc méret eltérés: a fejlécben ${curProgLen} B van tárolva, de a fizikai adat ${expectedProgLen} B.`);
-            }
+        const hasProgramHeader = CasParser.hasTapeProgramHeader(data, fileLen);
+        const curProgLen = hasProgramHeader ? data[130] | (data[131] << 8) : 0;
+        const expectedProgLen = Math.max(0, exactLen - 144);
+        if (hasProgramHeader && curProgLen !== expectedProgLen) {
+            issues.push(`Programfejléc méret eltérés: a fejlécben ${curProgLen} B van tárolva, de a fizikai adat ${expectedProgLen} B.`);
         }
         return {
             isValid: issues.length === 0,
+            canRepair: issues.length > 0,
             hasProgramHeader,
             issues,
             curBlocks,
@@ -1433,49 +1475,36 @@ class SimpleZip {
     /**
      * Kijavítja a CAS fejlécet és a programfejlécet a CasRepair1.0 logikája szerint.
      * Megszünteti a TVC emulátorokban jelentkező Error 231 (Érvénytelen .CAS fejléc) hibát.
+     * fileLen: a teljes fájl mérete, ha a data csak a fájl elejét (első klaszterét / blokkját) tartalmazza.
      */
-    static repairCasHeader(data) {
-        if (data.length < 128) {
-            return { repaired: false, changes: ['A fájl túl rövid (< 128 bájt).'] };
-        }
+    static repairCasHeader(data, fileLen = data.length) {
+        const check = CasParser.validateCasHeader(data, fileLen);
+        if (check.isValid)
+            return { repaired: false, changes: [] };
+        if (!check.canRepair)
+            throw new Error(check.issues[0]);
         const changes = [];
-        const fileLen = data.length;
         // 1. Típusbyte ellenőrzése
         if (data[0] !== 0x11 && data[0] !== 0x01) {
             data[0] = 0x11;
             changes.push('Fájltípus beállítva 0x11-re (Unbuffered/Program).');
         }
         // 2. Blokkok száma és utolsó blokk hossza a CasRepair1.0 képlete szerint
-        const newBlocks = Math.floor(fileLen / 128);
-        const newLastBlockLen = fileLen % 128;
-        const curBlocks = data[2] | (data[3] << 8);
-        const curLastBlockLen = data[4] | (data[5] << 8);
-        if (curBlocks !== newBlocks || curLastBlockLen !== newLastBlockLen) {
-            data[2] = newBlocks & 0xFF;
-            data[3] = (newBlocks >> 8) & 0xFF;
-            data[4] = newLastBlockLen & 0xFF;
+        if (check.curBlocks * 128 + check.curLastBlockLen !== check.expectedBlocks * 128 + check.expectedLastBlockLen ||
+            check.curLastBlockLen > 128 || check.curBlocks === 0) {
+            data[2] = check.expectedBlocks & 0xFF;
+            data[3] = (check.expectedBlocks >> 8) & 0xFF;
+            data[4] = check.expectedLastBlockLen;
             data[5] = 0x00;
-            changes.push(`CAS blokkadatok javítva: ${curBlocks} blk + ${curLastBlockLen} B → ${newBlocks} blk + ${newLastBlockLen} B.`);
+            changes.push(`CAS blokkadatok javítva: ${check.curBlocks} blk + ${check.curLastBlockLen} B → ${check.expectedBlocks} blk + ${check.expectedLastBlockLen} B.`);
         }
         // 3. 16-bájtos TVC programfejléc javítása
-        if (data.length >= 144) {
-            if (data[128] !== 0x00 || (data[129] !== 0x01 && data[129] !== 0x00)) {
-                data[128] = 0x00;
-                data[129] = 0x01; // Program típus
-                changes.push('16-bájtos TVC programfejléc inicializálva a 128. bájttól.');
-            }
-            const newProgLen = Math.max(0, fileLen - 144);
-            const curProgLen = data[130] | (data[131] << 8);
-            if (curProgLen !== newProgLen) {
-                data[130] = newProgLen & 0xFF;
-                data[131] = (newProgLen >> 8) & 0xFF;
-                changes.push(`Programméret javítva a 16-bájtos fejlécben: ${curProgLen} B → ${newProgLen} B.`);
-            }
+        if (check.hasProgramHeader && check.curProgLen !== check.expectedProgLen) {
+            data[130] = check.expectedProgLen & 0xFF;
+            data[131] = (check.expectedProgLen >> 8) & 0xFF;
+            changes.push(`Programméret javítva a 16-bájtos fejlécben: ${check.curProgLen} B → ${check.expectedProgLen} B.`);
         }
-        return {
-            repaired: changes.length > 0,
-            changes
-        };
+        return { repaired: changes.length > 0, changes };
     }
     /**
      * TVC ROM FAF7 szerinti hardveres CRC-16 számítás (MUDDLE alapérték: 0x2927 vagy 0x0000)
@@ -2654,6 +2683,7 @@ class DiskRescue {
             let isCas = first.ext.toUpperCase() === 'CAS';
             // Olvassuk ki az első rekordokat a CAS metaadatokhoz, ha releváns
             let casInfo = undefined;
+            let casNeedsRepair = false;
             let exactBytes = logicalBytes;
             if (allBlocks.length > 0) {
                 const firstBlockData = this.readBlockSafe(allBlocks[0]);
@@ -2669,6 +2699,7 @@ class DiskRescue {
                             exactBytes = parsed.exactLength;
                         }
                     }
+                    casNeedsRepair = isCas && CasParser.validateCasHeader(firstBlockData, logicalBytes).canRepair;
                 }
             }
             // Ha nem CAS fájl, de szöveges fájl: számítsuk ki a valós szöveghosszt (Ctrl+Z és 0xE5 padding levágásával)
@@ -2696,7 +2727,8 @@ class DiskRescue {
                 isReadOnly: first.isReadOnly,
                 isSystem: first.isSystem,
                 isCas,
-                casInfo
+                casInfo,
+                casNeedsRepair
             });
         }
         // Alapértelmezett sorrend: eredeti lemezsorrend (ahogy a katalógusban szerepel)
@@ -2924,10 +2956,12 @@ class DiskRescue {
         if (file.blocks.length === 0)
             throw new Error("A fájl nem rendelkezik blokkokkal.");
         const blk = file.blocks[0];
+        if (blk < this.format.dirBlocks || blk >= this.format.totalBlocks)
+            throw new Error('A fájl első blokkmutatója sérült.');
         const dirOffset = this.format.trackOffset * this.format.sectorsPerTrack * this.format.bytesPerSector;
         const blkOffset = dirOffset + blk * this.format.blockSize;
         const blockData = this.data.subarray(blkOffset, blkOffset + this.format.blockSize);
-        const result = CasParser.repairCasHeader(blockData);
+        const result = CasParser.repairCasHeader(blockData, file.logicalBytes);
         if (result.repaired) {
             this.refreshCatalog();
         }
@@ -3650,6 +3684,7 @@ class DiskRescue {
             const chain = isDirectory ? [] : this.getClusterChain(firstCluster);
             let isCas = ext.toUpperCase() === 'CAS';
             let casInfo = undefined;
+            let casNeedsRepair = false;
             if (!isDirectory && chain.length > 0) {
                 const firstClusterOff = this.getClusterOffset(chain[0]);
                 const headerLen = Math.min(this.clusterSize, size > 0 ? size : this.clusterSize);
@@ -3661,6 +3696,7 @@ class DiskRescue {
                         isCas = true;
                     }
                 }
+                casNeedsRepair = isCas && CasParser.validateCasHeader(headerBytes, size).canRepair;
             }
             files.push({
                 name,
@@ -3678,7 +3714,8 @@ class DiskRescue {
                 dateTime,
                 clusterChain: chain,
                 isCas,
-                casInfo
+                casInfo,
+                casNeedsRepair
             });
         }
         return files;
@@ -3972,7 +4009,7 @@ class DiskRescue {
         const clus = file.clusterChain[0];
         const clusOff = this.getClusterOffset(clus);
         const clusterData = this.data.subarray(clusOff, clusOff + this.clusterSize);
-        return CasParser.repairCasHeader(clusterData);
+        return CasParser.repairCasHeader(clusterData, file.size);
     }
     getVolumeLabel() {
         const rootBuf = this.data.subarray(this.rootDirStart, this.rootDirStart + this.rootDirSize);
@@ -5377,16 +5414,13 @@ class UpmApp {
             const hidBadge = f.isHidden ? `<span class="badge badge-raw">HID</span>` : '';
             const sizeStr = f.isDirectory ? '-' : `${f.size.toLocaleString()} B`;
             const allocStr = f.isDirectory ? '-' : `${(f.clusterChain.length * (this.fatDisk.getClusterSize() / 1024)).toFixed(0)} KB (${f.clusterChain.length} kl.)`;
-            const hasAutoRunSupport = !f.isDirectory && (f.isCas || (f.casInfo && f.casInfo.fileType === 0x11));
+            const hasAutoRunSupport = !f.isDirectory && f.casInfo?.hasProgramHeader;
             const autoRunBtn = hasAutoRunSupport ? `
         <button class="btn-action btn-autorun" title="${f.casInfo?.autoStart ? 'AutoRun KIKAPCSOLÁSA (0x00)' : 'AutoRun BEKAPCSOLÁSA (0xFF)'}" style="${f.casInfo?.autoStart ? 'color:#ffcc00;font-weight:bold;' : 'color:var(--text-muted);'}">
           ⚡
         </button>
       ` : '';
-            const isBrokenCas = f.isCas && f.casInfo && (f.casInfo.numBlocks !== Math.floor(f.size / 128) ||
-                f.casInfo.lastBlockLen !== (f.size % 128) ||
-                (f.casInfo.hasProgramHeader && f.casInfo.programLength !== Math.max(0, f.size - 144)));
-            const repairBtn = isBrokenCas ? `
+            const repairBtn = f.casNeedsRepair ? `
         <button class="btn-action btn-repair-cas" title="Hibás CAS fejléc adatok! Kattints a javításhoz (CasRepair / Error 231 fix)" style="color:#ffaa00;font-weight:bold;">
           🛠️
         </button>
@@ -5532,16 +5566,13 @@ class UpmApp {
                 ? `${f.casInfo.exactLength.toLocaleString()} B`
                 : `${f.logicalBytes.toLocaleString()} B`;
             const allocatedFormatted = `${(f.allocatedBytes / 1024).toFixed(0)} KB (${f.blocks.length} blokk)`;
-            const hasAutoRunSupport = f.isCas || (f.casInfo && f.casInfo.fileType === 0x11);
+            const hasAutoRunSupport = f.casInfo?.hasProgramHeader;
             const autoRunBtn = hasAutoRunSupport ? `
         <button class="btn-action btn-autorun" title="${f.casInfo?.autoStart ? 'AutoRun KIKAPCSOLÁSA (0x00)' : 'AutoRun BEKAPCSOLÁSA (0xFF)'}" style="${f.casInfo?.autoStart ? 'color:#ffcc00;font-weight:bold;' : 'color:var(--text-muted);'}">
           ⚡
         </button>
       ` : '';
-            const isBrokenCas = f.isCas && f.casInfo && (f.casInfo.numBlocks !== Math.floor(f.logicalBytes / 128) ||
-                f.casInfo.lastBlockLen !== (f.logicalBytes % 128) ||
-                (f.casInfo.hasProgramHeader && f.casInfo.programLength !== Math.max(0, f.logicalBytes - 144)));
-            const repairBtn = isBrokenCas ? `
+            const repairBtn = f.casNeedsRepair ? `
         <button class="btn-action btn-repair-cas" title="Hibás CAS fejléc adatok! Kattints a javításhoz (CasRepair / Error 231 fix)" style="color:#ffaa00;font-weight:bold;">
           🛠️
         </button>
@@ -5790,7 +5821,8 @@ class UpmApp {
         if (!cas) {
             return `<div class="info-card" style="padding:16px;text-align:center;color:var(--text-muted);">Nem található TVC CAS / program fejléc a fájlban.</div>`;
         }
-        const validation = CasParser.validateCasHeader(bytes);
+        // UPM-en a kiolvasott fájl már a fejléc szerint vágott, ezért a lemezen lévő teljes tartalmat vizsgáljuk
+        const validation = CasParser.validateCasHeader(this.activeSystem === 'DOS' ? bytes : this.disk.readFile(file.fullName, file.user ?? 0, false));
         const tvcCrc16 = CasParser.calculateTvcCrc16(bytes, 0x2927);
         const autoStatusHtml = `
       <div style="display:flex;align-items:center;gap:12px;margin-top:4px;">
@@ -5843,12 +5875,7 @@ class UpmApp {
           ` : `
             <div class="info-item">
               <span class="info-label">Automatikus indítás (AutoRun):</span>
-              <div style="display:flex;align-items:center;gap:12px;margin-top:4px;">
-                <span class="info-val" style="color:var(--text-muted);">Nincs programfejléc</span>
-                <button class="btn btn-secondary" id="btn-viewer-toggle-autorun" style="width:auto;padding:3px 10px;font-size:11.5px;font-weight:600;">
-                  ⚡ AutoRun bekapcsolása (fejléc létrehozása)
-                </button>
-              </div>
+              <span class="info-val" style="color:var(--text-muted);">Nem állítható (nincs programfejléc)</span>
             </div>
           `}
         </div>
@@ -5866,7 +5893,7 @@ class UpmApp {
                 </ul>
               ` : ''}
             </div>
-            ${!validation.isValid ? `
+            ${validation.canRepair ? `
               <button class="btn btn-primary" id="btn-viewer-repair-cas" style="width:auto;padding:6px 14px;font-size:12px;font-weight:700;">
                 🛠️ Fejléc javítása (CasRepair)
               </button>

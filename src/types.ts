@@ -159,6 +159,7 @@ export interface UpmFile {
   isSystem: boolean;
   isCas: boolean;
   casInfo?: CasInfo;
+  casNeedsRepair: boolean; // a CAS fejléc eltér a fájlmérettől és javítható
 }
 
 export interface BlockStatus {
@@ -185,4 +186,5 @@ export interface FatFileInfo {
   clusterChain: number[];
   isCas: boolean;
   casInfo?: CasInfo;
+  casNeedsRepair: boolean; // a CAS fejléc eltér a fájlmérettől és javítható
 }
